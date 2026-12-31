@@ -52,7 +52,7 @@ button:focus-visible,a:focus-visible{outline:3px solid var(--rust);outline-offse
 .changes b{display:block;color:var(--ink);font:600 1.65rem/1.15 var(--type);letter-spacing:-.025em}
 .sub{margin:34px 0 14px}
 .sub span{font:600 .9rem var(--mono);color:var(--brand);border-bottom:2px solid}
-section+section,#verificare{border-top:1px solid var(--rule);margin-top:38px}
+section+section,#verification{border-top:1px solid var(--rule);margin-top:38px}
 section{scroll-margin:20px}
 .table-wrap{overflow-x:auto;max-width:100%;margin-bottom:12px}
 table{width:100%;font-size:.96rem;font-variant-numeric:tabular-nums;border-collapse:collapse;line-height:1.22}
@@ -167,8 +167,8 @@ code{font: .97em var(--mono);overflow-wrap:anywhere}
 .findings h3{line-height:1.35;font-size:1.03rem;font-weight:625}
 .findings p{margin:0}
 .findings.tight>div{padding:12px 0}
-#viteza{border-top:1px solid var(--rule);margin-top:42px;padding:32px 0 15px;scroll-margin:20px}
-#viteza p{color:var(--muted)}
+#performance{border-top:1px solid var(--rule);margin-top:42px;padding:32px 0 15px;scroll-margin:20px}
+#performance p{color:var(--muted)}
 main>footer{flex-wrap:wrap}
 @media screen and (max-width:660px){
   .findings>div{display:block}

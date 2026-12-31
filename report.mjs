@@ -8,18 +8,18 @@ const output=process.argv[2]??here
 const data=JSON.parse(readFileSync(join(output,'results/summary.json'),'utf8'))
 const {tests,blobs,speed,soak,pool,recovery,pressure,restart}=data
 const failures=readFileSync(join(output,'results/speed/interruptions.csv'),'utf8').trim().split(/\r?\n/).slice(1).map(x=>x.split(',')[0])
-const interruption=failures.length?'În seria finală am repetat integral '+failures.length+' procese de măsurare după expirarea timpului de conectare. Am păstrat toate încercările în results/speed/interruptions.csv.':''
+const interruption=failures.length?'The speed benchmark repeated '+failures.length+' entire measurement process'+(failures.length===1?'':'es')+' after connection timeouts. All interrupted attempts are recorded in results/speed/interruptions.csv.':''
 const measuredAt=Number(readFileSync(join(output,'results/soak/server.csv'),'utf8').trim().split(/\r?\n/)[1].split(',')[0])
-const dateLabel=new Date(measuredAt).toLocaleDateString('ro-RO',{day:'numeric',month:'long',year:'numeric',timeZone:'Europe/Bucharest'})
-const n=(x,d=0)=>x.toLocaleString('ro-RO',{minimumFractionDigits:d,maximumFractionDigits:d,useGrouping:'always'})
+const dateLabel=new Date(measuredAt).toLocaleDateString('en-US',{day:'numeric',month:'long',year:'numeric',timeZone:'Europe/Bucharest'})
+const n=(x,d=0)=>x.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d,useGrouping:'always'})
 const signed=(x,d=1)=>(x>0?'+':'')+n(x,d)
 const delta=(x,y)=>(x/y-1)*100
 const clients=['blood040','blood030','node','rust']
 const people=['native','ed25519','parsec','node','rust']
 const colors={blood040:'green',blood030:'old',native:'green',rust:'copper',node:'blue',ed25519:'purple',parsec:'rose'}
-const names={blood040:'Blood 0.4.0',blood030:'Blood 0.3.0',native:'Blood · nativ',ed25519:'Blood · Ed25519',parsec:'Blood · PARSEC',rust:'Rust',node:'Node.js'}
+const names={blood040:'Blood 0.4.0',blood030:'Blood 0.3.0',native:'Blood · native',ed25519:'Blood · Ed25519',parsec:'Blood · PARSEC',rust:'Rust',node:'Node.js'}
 const links=['tcp','tls']
-const label=x=>x==='tcp'?'TCP local':'TLS 1.3'
+const label=x=>x==='tcp'?'Local TCP':'TLS 1.3'
 const get=(client,link)=>blobs[client+'-'+link]
 const metric=(client,link,what)=>speed[[client,link,what].join('-')]
 const spot=k=>'<span class="who '+colors[k]+'"><i></i>'+names[k]+'</span>'
@@ -27,21 +27,31 @@ const table=(caption,headers,rows,cls='')=>'<div class="table-wrap"><table class
 const title=(number,name)=>'<div class="sub"><span>'+number+'</span><h2>'+name+'</h2></div>'
 const note=x=>'<p class="note">'+x+'</p>'
 const span=(value,unit)=>'<b>'+value+'</b> '+unit
-const cases=[['connect_close','Deschidere și închidere'],['checkout_select_reset','Pool, citire și resetare'],['ping','PING'],['select_cached','SELECT cu reutilizare'],['select_uncached','SELECT fără reutilizare'],['primary_key','Căutare după cheie'],['rows_1000','Citire a 1.000 de rânduri'],['blob_64k','Transfer de 64 KiB'],['parallel1','Citiri cu 1 lucrător'],['parallel2','Citiri cu 2 lucrători'],['parallel4','Citiri cu 4 lucrători'],['parallel8','Citiri cu 8 lucrători']]
+const cases=[
+  ['connect_close','Connect and close'],['checkout_select_reset','Pool checkout, read and reset'],
+  ['ping','PING'],['select_cached','Cached SELECT'],['select_uncached','Uncached SELECT'],
+  ['primary_key','Primary key lookup'],['rows_1000','Read 1,000 rows'],['blob_64k','Transfer 64 KiB'],
+  ['parallel1','Reads with 1 worker'],['parallel2','Reads with 2 workers'],
+  ['parallel4','Reads with 4 workers'],['parallel8','Reads with 8 workers']
+]
 const speedClients=['blood040','node','rust']
-const variants=[['blood040','Modelul SQL inițial'],['inline','Modelul SQL, BLOB inclus în comandă'],['changed','Parametru care se schimbă'],['moved','Parametru care se schimbă, scalar_blob'],['bound','Parametru constant, reutilizat']]
+const variants=[
+  ['blood040','Default SQL template'],['inline','SQL template with inline BLOB'],
+  ['changed','Changing parameter'],['moved','Changing parameter with scalar_blob'],
+  ['bound','Reused constant parameter']
+]
 function bar(c,v,max){
   return '<span class="measure '+colors[c]+'"><i style="width:'+((100*v)/max).toFixed(2)+'%"></i><b>'+n(v,1)+'</b></span>'
 }
 function blobsTable(link){
   const max=Math.max(...clients.map(c=>get(c,link).ops))
-  return table('Transferuri de 1 MiB prin '+label(link),['Client','Transferuri/s','Interval','p95 (ms)','RAM (MiB)','Privat (MiB)'],clients.map(c=>{
+  return table('1 MiB transfers over '+label(link),['Client','Transfers/s','Range','p95 (ms)','RAM (MiB)','Private (MiB)'],clients.map(c=>{
     const v=get(c,link)
     return [spot(c),bar(c,v.ops,max),n(v.low,1)+'–'+n(v.high,1),n(v.p95,2),n(v.rss,2),n(v.commit,2)]
   }),'comparison')
 }
 function variantsTable(link){
-  return table('Metode de transmitere și conversie în Blood',['Blood 0.4.0','Transferuri/s','p95 (ms)','RAM (MiB)'],variants.map(([c,t])=>{
+  return table('BLOB transfer and conversion methods in Blood',['Blood 0.4.0','Transfers/s','p95 (ms)','RAM (MiB)'],variants.map(([c,t])=>{
     const v=get(c,link)
     return [t,n(v.ops,1),n(v.p95,2),n(v.rss,2)]
   }),'variants')
@@ -50,42 +60,42 @@ function splitEffect(link){
   const cur=get('blood040',link),off=get('inline',link)
   const advantage=delta(cur.ops,off.ops), pct=n(Math.abs(advantage),1)
   const count=cur.rates.filter((v,i)=>v>off.rates[i]).length
-  return 'Pe '+label(link)+', transmiterea separată a BLOB-ului a '+(advantage>=0?'crescut':'redus')+
-    ' mediana vitezei cu '+pct+'% față de includerea lui în comandă, la aceeași versiune 0.4.0. '+
-    'A fost mai rapidă în '+count+' din '+cur.runs+' runde. Serverul a înregistrat '+cur.longData+
-    ' comenzi de trimitere separată la Blood, '+get('node',link).longData+' la Node.js și '+get('rust',link).longData+' la Rust, în mediană pe proces, inclusiv încălzirea.'
+  return 'Sending the BLOB separately over '+label(link)+' '+(advantage>=0?'increased':'reduced')+
+    ' median throughput by '+pct+'% compared with including it in the command in the same 0.4.0 build. '+
+    'It was faster in '+count+' of '+cur.runs+' rounds. The server recorded a median of '+cur.longData+
+    ' long data commands per process for Blood, '+get('node',link).longData+' for Node.js, and '+get('rust',link).longData+' for Rust, including warm-up.'
 }
 function blobSection(link){
   const v=get('blood040',link),old=get('blood030',link),node=get('node',link)
   const wins=v.rates.filter((x,i)=>x>node.rates[i]).length
   const winner=clients.toSorted((a,b)=>get(b,link).ops-get(a,link).ops)[0]
-  return '<div class="hero"><div><div class="eyebrow">'+label(link)+' · BLOB de 1 MiB</div><h2>'+n(v.ops,1)+' <small>transferuri/s</small></h2><p>Fiecare operație trimite 1 MiB și verifică blocul primit înapoi. '+names[winner]+' a avut cea mai mare mediană.</p></div><div class="changes"><div>'+span(signed(delta(v.ops,old.ops))+'%','viteză față de 0.3.0')+'</div><div>'+span(signed(delta(v.rss,old.rss))+'%','RAM de vârf față de 0.3.0')+'</div></div></div>'+
-    title('05','Transfer și memorie')+blobsTable(link)+
-    note('Mediane din '+v.runs+' runde cu procese noi, câte 10 transferuri de încălzire și 100 măsurate. Intervalul arată cel mai lent și cel mai rapid rezultat de rundă. Blood 0.4.0 a depășit Node.js în '+wins+' din '+v.runs+' runde și versiunea Blood 0.3.0 în '+v.rates.filter((x,i)=>x>old.rates[i]).length+' din '+v.runs+'. Intervalele celor două versiuni Blood se suprapun.')+
-    note('RAM este mediana vârfurilor de memorie rezidentă ale proceselor. Coloana Privat arată mediana vârfurilor de memorie privată angajată de Windows. Acești indicatori au semnificații diferite și nu se adună. p95 este mediana percentilelor 95 calculate în fiecare rundă.')+
-    title('06','Ce schimbă modul de trimitere')+variantsTable(link)+
+  return '<div class="hero"><div><div class="eyebrow">'+label(link)+' · 1 MiB BLOB</div><h2>'+n(v.ops,1)+' <small>transfers/s</small></h2><p>Each operation sends 1 MiB and verifies the entire reply. '+names[winner]+' had the highest median throughput.</p></div><div class="changes"><div>'+span(signed(delta(v.ops,old.ops))+'%','throughput vs. 0.3.0')+'</div><div>'+span(signed(delta(v.rss,old.rss))+'%','peak RAM vs. 0.3.0')+'</div></div></div>'+
+    title('05','Transfer speed and memory')+blobsTable(link)+
+    note('Medians from '+v.runs+' rounds in fresh processes, with 10 warm-up and 100 timed transfers each. The range spans the slowest and fastest rounds. Blood 0.4.0 outperformed Node.js in '+wins+' of '+v.runs+' rounds and Blood 0.3.0 in '+v.rates.filter((x,i)=>x>old.rates[i]).length+' of '+v.runs+'. The two Blood versions have overlapping ranges.')+
+    note('RAM is the median peak resident memory per process. Private is the median peak of committed private memory on Windows. The figures overlap. Read them separately. The p95 column shows the median of the per-round 95th percentiles.')+
+    title('06','How the transfer method affects throughput')+variantsTable(link)+
     note(splitEffect(link))+
-    note('Comparația principală păstrează modelul SQL folosit în 0.3.0. Rândul următor dezactivează trimiterea separată. Ultimele trei folosesc o instrucțiune pregătită o singură dată. Pentru date variabile, fiecare operație modifică începutul, mijlocul și sfârșitul blocului. Toți clienții verifică integral rezultatul.')
+    note('The first row uses the same SQL template as 0.3.0. The second disables separate transfers. The last three variants prepare a statement once. With changing data, each operation modifies the start, middle, and end of the block. All clients verify the entire reply.')
 }
 function speedTable(link){
-  return table('Viteză în operații pe secundă prin '+label(link),['Operații pe secundă',...speedClients.map(spot)],cases.map(([id,t])=>{
+  return table('Throughput in operations per second over '+label(link),['Operations per second',...speedClients.map(spot)],cases.map(([id,t])=>{
     const vals=speedClients.map(c=>metric(c,link,id).ops)
     return [t,...vals.map(x=>x===Math.max(...vals)?'<strong>'+n(x)+'</strong>':n(x))]
   }))
 }
 function authTable(link){
-  return table('Deschidere și închidere a unei sesiuni Blood',['Cont','Conectări/s','p50 (ms)','p95 (ms)'],people.slice(0,3).map((who,i)=>{
+  return table('Open and close one Blood session',['Account','Connections/s','p50 (ms)','p95 (ms)'],people.slice(0,3).map((who,i)=>{
     const v=metric(i?who:'blood040',link,'connect_close')
     return [spot(who),n(v.ops,1),n(v.p50,2),n(v.p95,2)]
   }))
 }
 function speedSection(link){
   const r=metric('blood040',link,'connect_close').runs
-  return title('07','Conexiuni și interogări')+speedTable(link)+
-    note('Mediane din '+r+' runde separate pe fiecare client, cu autentificare nativă. Sunt evidențiate cele mai mari valori din fiecare rând. O operație cu 1.000 de rânduri include verificarea tuturor rândurilor. În paralel, fiecare lucrător face 10.000 de citiri.')+
+  return title('07','Connections and queries')+speedTable(link)+
+    note('Medians from '+r+' separate rounds per client with native authentication. Bold values mark the highest rate in each row. Reading 1,000 rows counts as one operation and includes checking every row. Each parallel worker runs 10,000 reads.')+
     (interruption?note(interruption):'')+
-    title('08','Costul autentificării')+authTable(link)+
-    note('100 de sesiuni fizice noi pe rundă. Conectarea include autentificarea, inițializarea și închiderea. Folosește o sesiune persistentă sau un pool pentru cereri repetate. PARSEC este disponibil în MariaDB de la 11.6. În acest driver, Ed25519 cere o parolă de exact 32 de octeți în UTF-8.')
+    title('08','Authentication overhead')+authTable(link)+
+    note('Each round opens 100 new physical sessions. Timings include authentication, session initialization, and close. Reuse a session or a pool for repeated requests. MariaDB offers PARSEC from version 11.6. In this driver, Ed25519 requires a password of exactly 32 UTF-8 bytes.')
 }
 function chart(link){
   const series=people.map(k=>[k,soak.clients[k+'-'+link].trend])
@@ -102,54 +112,54 @@ function chart(link){
       const pts=values.map((v,j)=>(42+(j+.5)*(width-76)/60).toFixed(2)+','+y(v).toFixed(2)).join(' ')
       return '<polyline class="'+colors[c]+'" points="'+pts+'" stroke-dasharray="'+dashes[i]+'"><title>'+names[c]+'</title></polyline>'
     }).join('')
-      return '<svg class="'+klass+'" viewBox="0 0 '+width+' 230" role="img" aria-label="Memoria proceselor în cele zece minute de test pe '+label(link)+'">'+grid+marks+lines+'</svg>'
+    return '<svg class="'+klass+'" viewBox="0 0 '+width+' 230" role="img" aria-label="Resident process memory over ten minutes using '+label(link)+'">'+grid+marks+lines+'</svg>'
   }
-  return '<figure><figcaption>RAM rezidentă în MiB · 10 minute, mediane la 10 secunde</figcaption>'+svg(820,'wide')+svg(368,'small')+'<div class="legend">'+people.map(spot).join('')+'</div></figure>'
+  return '<figure><figcaption>Resident memory (MiB) by minute · 10-second medians</figcaption>'+svg(820,'wide')+svg(368,'small')+'<div class="legend">'+people.map(spot).join('')+'</div></figure>'
 }
 function stableTable(link){
-  return table('Memorie și latențe la ritm fix',['Proces','RAM mediană','RAM de vârf','Δ privat','p95 (ms)'],people.map(k=>{
+  return table('Fixed-rate memory and latency',['Process','Median RAM','Peak RAM','Private Δ','p95 (ms)'],people.map(k=>{
     const x=soak.clients[k+'-'+link]
     return [spot(k),n(x.rss,2),n(x.peak,2),signed(x.change,2),n(x.medianP95,3)]
   }))
 }
 function poolTable(link) {
-  return table('Pool după transferul unui BLOB de 1 MiB pe fiecare conexiune',['Sesiuni','Buffere active','Buffere în repaus','RAM activă','RAM în repaus'],[1,8,16].map(k=>{
+  return table('Pool memory after a 1 MiB BLOB transfer per connection',['Sessions','Active buffers','Idle buffers','Active RAM','Idle RAM'],[1,8,16].map(k=>{
     const x=pool[link+'-'+k]
     return [k,n(x.heldBuffers,2),n(x.idleBuffers,2),n(x.held,2),n(x.idle,2)]
   }))
 }
 function stableSection(link) {
-  return title('09','Stabilitate timp de 10 minute')+
-    '<p class="lead">'+n(soak.reads)+' de citiri verificate în zece procese, fără conexiuni abandonate. Fiecare proces a menținut ritmul de 1.000 de citiri pe secundă și a verificat câte un BLOB diferit la fiecare 10 secunde.</p>'+
+  return title('09','Ten-minute stability test')+
+    '<p class="lead">'+n(soak.reads)+' verified reads across ten processes with no aborted connections. Each process sustained 1,000 reads per second and verified a different BLOB every 10 seconds.</p>'+
     chart(link)+stableTable(link)+
-    note('Valorile de memorie sunt în MiB. Δ privat compară mediana memoriei private angajate în minutul 10 cu cea din minutul 2. p95 este mediana valorilor p95 din cele 600 de loturi de citiri. Liniile Blood se pot suprapune. Serverul a fost măsurat separat și a avut un vârf de '+n(soak.serverPeak,1)+' MiB RAM.')+
-    title('10','Ce rămâne în pool')+poolTable(link)+
-    note('Valori în MiB. Fiecare sesiune a transferat 1 MiB înainte de returnarea în pool. Bufferele acoperă doar recepția protocolului SQL. RAM include și biblioteca TLS, alocatorul și restul procesului. Cele două faze au fost eșantionate la aproximativ 100 ms.')
+    note('Memory is in MiB. Private Δ compares median committed private memory in minute 10 with minute 2. The p95 column shows the median of 600 batch p95 values. The Blood lines can overlap. The server was measured separately and peaked at '+n(soak.serverPeak,1)+' MiB of RAM.')+
+    title('10','Memory retained by the pool')+poolTable(link)+
+    note('All values are in MiB. Each session transferred 1 MiB before returning to the pool. Buffer counts cover SQL receive buffers only. RAM also includes TLS, the allocator, and the rest of the process. Both phases were sampled roughly every 100 ms.')
 }
-const resourceHeads=['Proces','Legătură','RAM','RAM privată','Angajată','CPU (s)','Handle-uri']
+const resourceHeads=['Process','Transport','RAM','Private RAM','Committed','CPU (s)','Handles']
 const resourceRows=links.flatMap(link=>people.map(k=>{
   const x=soak.clients[k+'-'+link]
   return [names[k],link.toUpperCase(),n(x.rss,2),n(x.privateRss,2),n(x.privateCommit,2),n(x.cpu,2),n(x.earlyHandles,1)+' → '+n(x.lateHandles,1)]
 }))
-const privateDescription='RAM reprezintă memoria rezidentă totală a procesului, inclusiv paginile partajate. RAM privată arată doar paginile rezidente proprii. Memoria privată angajată de Windows poate include pagini nerezidente. Valorile sunt mediane în MiB. Nu le aduna.'
-const cpuDescription='Coloana CPU arată secundele de procesor consumate de toate firele procesului client în testul de zece minute. Coloana finală compară numărul median de resurse Windows deschise în minutul 2 și în minutul 10. Acesta include și alte resurse în afara conexiunilor.'
+const privateDescription='RAM is total resident process memory, including shared pages. Private RAM counts resident pages unique to the process. Committed private memory can include nonresident pages. These are medians in MiB. The columns overlap and should be read separately.'
+const cpuDescription='CPU shows processor seconds across all threads of each client during the ten-minute test. The final column compares the median handle counts in minutes 2 and 10. Handles include other Windows resources as well as sockets.'
 function resourceSection(){
   const peak=Math.max(...people.map(key=>soak.clients[key+'-tcp'].privateRss))
   const v=soak.clients['native-tcp']
-  return title('11','Câtă memorie ocupă fiecare proces')+
-    '<p class="lead">Fiecare client a verificat 600.000 de citiri cu patru lucrători, o sesiune pentru tranzacții și o țintă de 1.000 de citiri pe secundă. Valorile includ biblioteca, mediul de execuție și datele clientului de test.</p>'+
-    table('RAM și resurse în Windows, probă de 10 minute',resourceHeads,resourceRows)+
+  return title('11','Memory use by process')+
+    '<p class="lead">Each client verified 600,000 reads with four workers, a separate transaction session, and a target of 1,000 reads per second. Figures include the driver, runtime, and data held by the test client.</p>'+
+    table('Windows process resources during the ten-minute test',resourceHeads,resourceRows)+
     note(privateDescription)+note(cpuDescription)+
-    '<div class="callout"><h3>Memoria rezidentă privată prin TCP</h3><div class="rss-bars">'+people.map(k=>'<div>'+spot(k)+bar(k,soak.clients[k+'-tcp'].privateRss,peak)+'</div>').join('')+'</div><p>În proba cu autentificare nativă, procesul Blood a folosit '+n(v.privateRss,2)+' MiB de RAM privată dintr-un total rezident de '+n(v.rss,2)+' MiB.</p></div>'+
-    note('MariaDB a rulat într-un proces separat, cu o mediană de '+n(soak.serverRss,2)+' MiB RAM, inclusiv '+n(soak.serverPrivateRss,2)+' MiB rezidenți privați. Memoria privată angajată a serverului a avut mediana de '+n(soak.serverCommit,2)+' MiB.')+
-    note('Înregistrări la aproximativ o secundă, pe un singur calculator. Primele probe ale fiecărui proces pot include încălzirea. Fluctuațiile mici nu demonstrează prezența sau absența unei pierderi de memorie.')
+    '<div class="callout"><h3>Private resident memory over TCP (MiB)</h3><div class="rss-bars">'+people.map(k=>'<div>'+spot(k)+bar(k,soak.clients[k+'-tcp'].privateRss,peak)+'</div>').join('')+'</div><p>With native authentication, the Blood process used '+n(v.privateRss,2)+' MiB of private RAM out of '+n(v.rss,2)+' MiB of total resident memory.</p></div>'+
+    note('MariaDB ran separately. Its median resident memory was '+n(soak.serverRss,2)+' MiB, including '+n(soak.serverPrivateRss,2)+' MiB of private resident pages. The median for committed private server memory was '+n(soak.serverCommit,2)+' MiB.')+
+    note('Samples were taken roughly once a second on one computer. Early samples may include warm-up. Small fluctuations alone cannot establish or rule out a memory leak.')
 }
 const attemptRows=()=>people.flatMap(c=>links.map(l=>{
   const v=data.attempts[c+'-'+l]
   return [names[c],label(l),n(v.ok)+' / '+n(v.count),n(v.seen),n(v.p95,2),n(v.max,2)]
 }))
 const attemptSum=Object.values(data.attempts).reduce((a,r)=>a+r.ok,0)
-const attemptHeaders=['Client','Transport','Reușite','La server','p95 (ms)','Max. (ms)']
+const attemptHeaders=['Client','Transport','Successful','Server count','p95 (ms)','Max (ms)']
 // Read historical notes from their own files. Do not mix samples or
 // recompute the current benchmarks using previous campaigns.
 function archiveRow(file,match){
@@ -161,43 +171,43 @@ function archiveRow(file,match){
 }
 const prevRate=(engine,kind)=>Number(archiveRow('v020.csv',r=>r.engine===engine&&r.transport==='tcp'&&r.case===kind).ops_s)
 const stage=archiveRow('stages.csv',r=>r.tag==='phasetime'&&r.link==='tcp'&&r.method==='default')
-const previousTitle='De ce apăreau '+n(prevRate('blood','connect_close'))+' de conectări pe secundă'
-const previousDial='În seria din 0.2.0, unele conectări TCP pe Windows așteptau aproape 15 ms până când socketul putea fi folosit pentru scriere. Într-o probă separată cu '+n(+stage.samples)+' de cicluri, conectarea a consumat '+n(+stage.dial_ms,1)+' din '+n(+stage.total_ms,1)+' ms. Inițializarea sesiunii a durat '+n(+stage.session_ms,1)+' ms în total.'
-const currentDial='MariaDB trimite primul mesaj. Din 0.2.1, pe Windows, driverul îi acordă până la 5 ms pentru a sosi, apoi verifică starea conexiunii. În cele trei runde noi, 0.4.0 a avut o mediană de '+n(metric('blood040','tcp','connect_close').ops)+' cicluri/s pe TCP. Seriile istorice au fost măsurate separat.'
-const previousBlob='La 1 MiB pe TCP, Node.js obținea '+n(prevRate('node','blob_1m'),1)+' transferuri/s în seria inițială, iar Blood 0.2.0 obținea '+n(prevRate('blood','blob_1m'),1)+'. Atunci, Blood includea blocul în comanda de execuție. Am izolat costul în 0.4.0, schimbând numai modul de trimitere. Mediana a fost '+n(get('inline','tcp').ops,1)+' transferuri/s cu blocul inclus și '+n(get('blood040','tcp').ops,1)+' cu blocul trimis separat. Pentru TLS, efectul a fost diferit. Vezi secțiunea 06.'
+const previousTitle='Why the earlier test showed '+n(prevRate('blood','connect_close'))+' connections per second'
+const previousDial='In the 0.2.0 series, some Windows TCP connections waited nearly 15 ms for the socket to become writable. In a separate test of '+n(+stage.samples)+' cycles, connecting took '+n(+stage.dial_ms,1)+' of '+n(+stage.total_ms,1)+' ms. Session initialization took a total of '+n(+stage.session_ms,1)+' ms.'
+const currentDial='MariaDB sends the first message. Since 0.2.1, the Windows driver waits up to 5 ms for that greeting before checking connection status. Across three new rounds, 0.4.0 achieved a median of '+n(metric('blood040','tcp','connect_close').ops)+' TCP cycles/s. The historical measurements came from a separate series.'
+const previousBlob='In the original 1 MiB TCP test, Node.js reached '+n(prevRate('node','blob_1m'),1)+' transfers/s and Blood 0.2.0 reached '+n(prevRate('blood','blob_1m'),1)+'. Blood then included the block in the execute command. Changing only the transfer method in 0.4.0 gave medians of '+n(get('inline','tcp').ops,1)+' transfers/s inline and '+n(get('blood040','tcp').ops,1)+' with separate transfers. The effect differed over TLS. See the 1 MiB transfer comparison.'
 function attemptsSection(){
-  return title('12','Ce se întâmplă la conectări repetate')+
-    '<p class="lead">Într-o probă separată au reușit '+n(attemptSum)+' din 6.500 de conectări fizice. Am păstrat durata și rezultatul fiecărei încercări și am verificat atât ID-urile de sesiune, cât și contoarele MariaDB.</p>'+
-    table('Test separat de conectări succesive',attemptHeaders,attemptRows())+
-    note('Fiecare client a deschis 1.000 de conexiuni TCP și 300 prin TLS. Contorul de conexiuni al serverului exclude, în tabel, sesiunea de control și citirea de monitorizare. Fiecare ID de sesiune reușită a fost verificat. Sunt prezentate latențele tuturor încercărilor, fără repetare.')+
-    (interruption?'<div class="callout"><h3>Incidente în seriile de viteză</h3><p>'+interruption+'</p></div>':'')+
-    note('Proba de zece minute păstrează sesiunile deja create. Deschiderea repetată a unor sesiuni noi măsoară un risc diferit. În proba de repornire, încercările efectuate intenționat cu serverul oprit sunt raportate separat.')+
+  return title('12','Repeated connection attempts')+
+    '<p class="lead">In a separate test, '+n(attemptSum)+' of 6,500 physical connection attempts succeeded. We recorded every attempt and its duration, then verified the session IDs and MariaDB counters.</p>'+
+    table('Independent test of consecutive connections',attemptHeaders,attemptRows())+
+    note('Each client configuration made 1,000 TCP and 300 TLS attempts. The server counts shown here exclude control and monitoring connections. We verified every successful session ID. Latencies cover every attempt, without retries.')+
+    (interruption?'<div class="callout"><h3>Speed test interruptions</h3><p>'+interruption+'</p></div>':'')+
+    note('The ten-minute test reuses sessions. Repeated connection setup tests a different type of failure. The restart test reports intentional attempts while the server was down separately.')+
     '<div class="callout"><h3>'+previousTitle+'</h3><p>'+previousDial+'</p><p>'+currentDial+'</p></div>'+
     note(previousBlob)
 }
 function verificationSection() {
   const count=Object.values(recovery).reduce((a,v)=>a+v.n,0)
-  return title('13','Ce s-a verificat pe server')+
-    table('Testele funcționale și conectările independente',['MariaDB','Offline','Pe server','Total','Conectări separate'],tests.map(x=>[x.version,22,x.live,x.count+' / '+x.count,x.probes]))+
-    note('Probele au returnat valoarea 42 pe TCP și TLS pentru fiecare metodă acceptată. Pe MariaDB 12.1.2, toate cele 77 de teste au trecut și în modurile de protecție a memoriei guard și guard=underflow. Au fost testate și parole greșite, metode nepotrivite, un certificat cu nume diferit, limita de memorie și valori binare mai mari de 16 MiB. Separat, au trecut cele nouă teste extrase din documentație.')+
-    '<div class="callout"><h3>O confirmare pierdută poate ascunde un COMMIT reușit</h3><p>Într-un test controlat, serverul a aplicat actualizarea, iar clientul a pierdut răspunsul. Un observator separat a găsit exact o modificare. Driverul a marcat sesiunea inutilizabilă și a păstrat <code>commit_uncertain()</code> activ. Verifică operațiunea pe o sesiune nouă înainte să o repeți.</p></div>'+
-    title('14','Recuperarea după întreruperi')+
-    table('Recuperare pe un server separat cu expirare la două secunde',['Situație','Reușite','Mediană (ms)','p95 (ms)'],links.flatMap(link=>['stale_recovery','timeout_recovery'].map((test,i)=>{
+  return title('13','Server compatibility')+
+    table('Functional tests and independent connections',['MariaDB','Offline','Live','Passed','Separate probes'],tests.map(x=>[x.version,22,x.live,x.count+' / '+x.count,x.probes]))+
+    note('Probes returned 42 over TCP and TLS for each supported authentication method. On 12.1.2, all 77 tests also passed with guard and guard=underflow. Tests covered incorrect passwords, mismatched methods and certificate names, memory limits, and binary values larger than 16 MiB. All nine documentation examples passed separately.')+
+    '<div class="callout"><h3>A commit can succeed even when the reply is lost</h3><p>In a controlled test, the server applied an update and the client lost the reply. A separate observer saw exactly one change. The driver retired the session and kept <code>commit_uncertain()</code> true. Verify the effect on a new session before retrying.</p></div>'+
+    title('14','Recovery after interruptions')+
+    table('Recovery on a separate server with a two-second idle timeout',['Scenario','Successful','Median (ms)','p95 (ms)'],links.flatMap(link=>['stale_recovery','timeout_recovery'].map((test,i)=>{
       const x=recovery[link+'-'+test]
-      return [(i?'Depășirea timpului':'Sesiune expirată')+' · '+label(link),x.n+' / '+x.n,n(x.median,2),n(x.p95,2)]
+      return [(i?'Command timeout':'Expired session')+' · '+label(link),x.n+' / '+x.n,n(x.median,2),n(x.p95,2)]
     })))+
-    note('În toate cele '+count+' de cazuri, o sesiune nouă a returnat corect 42. Cronometrarea începe după eroarea forțată sau după perioada de inactivitate. Celelalte teste au întrerupt sesiuni înainte de COMMIT, la COMMIT și în timpul trimiterii datelor binare.')+
-    title('15','Domeniul măsurătorilor')+
-    '<p>Windows 11 x64 · Ryzen 7 4800H · 8 nuclee și 16 fire · MariaDB 12.1.2 pe loopback · Blood 0.0.28 · Node.js 26.15.1 cu mariadb 3.5.6 · Rust 1.101.0 cu mysql 28.0.4. Blood și Rust au fost compilate în modul release.</p>'+
-    '<p>În proba de stabilitate, serverul a numărat '+n(soak.executions)+' execuții pregătite, '+n(soak.commits)+' COMMIT și '+n(soak.rollbacks)+' ROLLBACK. Totalul include încălzirea și verificările suplimentare. Datele provin dintr-o singură mașină. Rezultatele pot varia în rețea și sub altă sarcină.</p>'+
-    '<p class="warning"><b>Versiune experimentală.</b> Proiectul Blood descrie criptografia și TLS ca neauditate și recomandă evitarea lor în producție. Zece minute de testare nu pot exclude toate pierderile de memorie.</p>'
+    note('A new session returned 42 in all '+count+' cases. Timing began after the forced failure or idle period. Other tests interrupted sessions before COMMIT, at COMMIT, and during binary transfers.')+
+    title('15','Test environment and limits')+
+    '<p>Windows 11 x64 · Ryzen 7 4800H · 8 cores and 16 threads · MariaDB 12.1.2 on loopback · Blood 0.0.28 · Node.js 26.15.1 with mariadb 3.5.6 · Rust 1.101.0 with mysql 28.0.4. Blood and Rust used release builds.</p>'+
+    '<p>During the soak, MariaDB recorded '+n(soak.executions)+' prepared executions, '+n(soak.commits)+' commits, and '+n(soak.rollbacks)+' rollbacks. This includes warm-up and additional checks. Results come from one computer and can vary with network conditions and workload.</p>'+
+    '<p class="warning"><b>Experimental release.</b> The Blood maintainers advise against production use of their unaudited cryptography and TLS. A ten-minute test cannot rule out slow memory leaks.</p>'
 }
-const pressureHeads=['Transport','Preluări','În coadă','Reutilizări','p95 (ms)','p99 (ms)','Erori']
+const pressureHeads=['Transport','Checkouts','Queued','Reused','p95 (ms)','p99 (ms)','Errors']
 const pressureRows=links.map(l=>{
   const x=pressure[l]
   return [label(l),n(x.completed),n(x.queued),n(x.reused),n(x.p95,2),n(x.p99,2),n(x.errors)]
 })
-const restartHeads=['Transport','Anulări','Confirmări','Sesiuni eliminate','Mediană (ms)','Max. (ms)']
+const restartHeads=['Transport','Rollbacks','Commits','Sessions discarded','Median (ms)','Max (ms)']
 const restartRows=links.map(l=>{
   const x=restart[l]
   return [label(l),x.rolledBack,x.committed,x.discarded,n(x.readyMs,2),n(x.worstMs,2)]
@@ -207,110 +217,110 @@ const lost=pressure.tcp.errors+pressure.tls.errors
 const rollbackCount=restart.tcp.rolledBack+restart.tls.rolledBack
 const downCount=links.reduce((a,l)=>a+restart[l].downTimeouts+restart[l].downFailures,0)
 const maxWaiting=Math.max(...links.map(l=>pressure[l].peakWaiting))
-const policySummary='Opt lucrători au împărțit două conexiuni. Fiecare a verificat că sesiunea primită era curată, a scris o variabilă proprie și a recitit-o. În cele trei runde pe fiecare transport, cel mult '+maxWaiting+' cereri au așteptat simultan un loc.'
-const restartSummary='Am repornit de trei ori instanța MariaDB prin oprire controlată, cu doi clienți rămași în funcțiune. Fiecare avea o tranzacție deschisă și o sesiune în repaus. O conexiune de control a verificat valorile din InnoDB înainte și după fiecare repornire.'
-const restartTiming='Timpul include obținerea unei conexiuni noi, citirea de control și returnarea în pool după semnalul de disponibilitate. Oprirea și pornirea sunt separate. Medianele au fost '+n(restart.tcp.shutdownMs)+' ms la oprire și '+n(restart.tcp.startupMs)+' ms la pornire, inclusiv verificările locale.'
-const downtime='În timpul opririlor am încercat intenționat '+downCount+' conectări. Toate au raportat indisponibilitatea, în mediană după '+n(restart.tcp.downMs,1)+' ms prin TCP și '+n(restart.tls.downMs,1)+' ms prin TLS. Testul acoperă reporniri controlate. Avariile de disc, întreruperile de curent și comutarea la o replică rămân neverificate.'
+const policySummary='Eight workers shared two connections. Each worker checked for a clean session, wrote a session variable, and read it back. Across three rounds per transport, at most '+maxWaiting+' requests waited at once.'
+const restartSummary='We restarted MariaDB three times with both clients still running. Each client had one open transaction and one idle session. A control connection checked the InnoDB values before and after each graceful restart.'
+const restartTiming='Recovery time starts at the ready signal and includes opening a new connection, verifying the value, and returning the session to the pool. Median shutdown and startup times were '+n(restart.tcp.shutdownMs)+' ms and '+n(restart.tcp.startupMs)+' ms respectively, including local checks. Both are separate from recovery time.'
+const downtime='We attempted '+downCount+' connections while the server was offline. All detected the outage. Median detection times were '+n(restart.tcp.downMs,1)+' ms over TCP and '+n(restart.tls.downMs,1)+' ms over TLS. Disk failure, power loss, and replica failover remain untested.'
 function operationsSection(){
-  return '<div class="hero"><div><div class="eyebrow">Pool de conexiuni · TCP și TLS</div><h2>'+n(issued)+' <small>preluări</small></h2><p>'+policySummary+'</p></div><div class="changes"><div>'+span(n(lost),'erori la preluare sau resetare')+'</div><div>'+span(rollbackCount+' / '+rollbackCount,'tranzacții anulate la repornire')+'</div></div></div>'+
-    title('01','Cât așteaptă o cerere pentru o conexiune')+
-    table('Preluări sub sarcină',pressureHeads,pressureRows)+
-    note('Preluarea include așteptarea, verificarea conexiunii sau deschiderea ei. Pentru p95 și p99 am folosit mediana percentilelor din trei runde de 4.000 de preluări. Procesele au atins '+n(pressure.tcp.peak,2)+' MiB RAM prin TCP și '+n(pressure.tls.peak,2)+' MiB prin TLS.')+
-    note('Fiecare rundă a folosit exact două sesiuni fizice. La final, pool-ul a oprit admiterea cererilor și a închis ambele sesiuni. Am verificat separat limita cozii, ordinea de preluare, anularea și expirarea cererilor.')+
-    title('02','Ce rămâne după o repornire')+
+  return '<div class="hero"><div><div class="eyebrow">Connection pool · TCP and TLS</div><h2>'+n(issued)+' <small>checkouts</small></h2><p>'+policySummary+'</p></div><div class="changes"><div>'+span(n(lost),'checkout or reset errors')+'</div><div>'+span(rollbackCount+' / '+rollbackCount,'open transactions rolled back on restart')+'</div></div></div>'+
+    title('01','How long requests wait for a connection')+
+    table('Pool checkouts under load',pressureHeads,pressureRows)+
+    note('Checkout time includes waiting and validating or opening a connection. The p95 and p99 values are medians of per-round percentiles across three rounds of 4,000 checkouts. Peak RAM was '+n(pressure.tcp.peak,2)+' MiB over TCP and '+n(pressure.tls.peak,2)+' MiB over TLS.')+
+    note('Each round used exactly two physical sessions. The pool stopped accepting requests and closed both sessions at the end. Separate tests covered queue limits, checkout order, cancellation, and timeouts.')+
+    title('02','What survives a restart')+
     '<p class="lead">'+restartSummary+'</p>'+
-    table('Rezultatul tranzacțiilor și timpul de recuperare',restartHeads,restartRows)+
-    note('Modificările neconfirmate au dispărut. La fiecare revenire, fiecare client a scris o singură modificare nouă. Un observator a găsit exact trei modificări confirmate pentru fiecare client.')+
+    table('Transaction outcomes and recovery times',restartHeads,restartRows)+
+    note('MariaDB rolled back all uncommitted changes. Each client committed one new change per restart. An independent observer found exactly three committed changes per client.')+
     note(restartTiming)+note(downtime)+
-    '<p class="warning"><b>Utilizare experimentală.</b> Pentru dezvoltare și medii de test. Autorii Blood 0.0.28 avertizează că implementările criptografice și TLS sunt neauditate și recomandă evitarea lor în producție.</p>'
+    '<p class="warning"><b>Experimental.</b> Use this driver for development and isolated testing. The Blood 0.0.28 maintainers advise against production use of their unaudited cryptography and TLS.</p>'
 }
 const casesTx=[
-  ['Comandă DDL într-o tranzacție','Pe 0.3.0, crearea unui tabel deja existent a eșuat, însă actualizarea anterioară a rămas salvată după ROLLBACK.','Pe 0.4.0, driverul refuză comanda înainte de trimitere. Doar ROLLBACK poate încheia tranzacția.'],
-  ['Identificator de pe altă sesiune','În 0.3.0, două sesiuni puteau avea tranzacții cu același număr.','În proba cu 0.4.0, citirea, COMMIT și ROLLBACK cu identificatorul altei sesiuni au fost refuzate.'],
-  ['Server configurat cu CHAIN','Cu 0.3.0, COMMIT pornea automat altă tranzacție și conexiunea era marcată ca nesigură.','0.4.0 încheie explicit tranzacția. Au fost verificate atât CHAIN, cât și RELEASE, la COMMIT și ROLLBACK.']
+  ['DDL inside a transaction','In 0.3.0, creating a table that already existed failed, but the prior update persisted after ROLLBACK.','In 0.4.0, the driver rejects the statement before sending it. Only ROLLBACK can end the transaction.'],
+  ['Transaction ID from another session','In 0.3.0, two sessions could share a transaction number.','The 0.4.0 test rejected reads, COMMIT, and ROLLBACK using an ID from another session.'],
+  ['Server set to CHAIN','With 0.3.0, COMMIT started a new transaction and the driver marked the connection unusable.','Version 0.4.0 ends the transaction explicitly. Tests covered CHAIN and RELEASE for both COMMIT and ROLLBACK.']
 ]
-const requestText='Am eliminat răspunsul real la COMMIT după ce serverul a aplicat actualizarea. O cheie unică, înregistrată în aceeași tranzacție cu modificarea, a permis recunoașterea cererii pe o sesiune nouă. Două cereri simultane cu aceeași cheie au aplicat operația o singură dată. O cheie refolosită cu alte date a fost refuzată.'
-const requestScope='Aplicația trebuie să păstreze cheia și datele cererii și să le verifice pe serverul principal. Driverul nu repetă automat comenzile. O pierdere a confirmării în modul autocommit poate fi detectată separat prin execution_uncertain().'
+const requestText='The test dropped the COMMIT reply after the server applied the update. Recording a unique request key in the same transaction let a new session identify the operation. Two concurrent requests with the same key applied the change once. The application rejected the same key with different data.'
+const requestScope='Keep the request key and payload and verify both on the primary server. The driver never replays commands automatically. For a lost autocommit reply, check execution_uncertain() separately.'
 const timeouts=[
-  ['Limită pe server','Cu o limită de 120 ms, MariaDB a oprit interogarea lentă și a trimis codul 1969. Am putut anula tranzacția pe aceeași sesiune. O limită existentă de 75 ms a fost păstrată.'],
-  ['Timp depășit pe client','Când răspunsul nu a sosit la timp, clientul a renunțat la conexiune. La următoarea cerere, pool-ul a livrat o sesiune nouă.'],
-  ['Blocare InnoDB','Două tranzacții au cerut același rând. La codul 1205, driverul a retras sesiunea afectată. Scrierea anterioară din acea tranzacție a fost anulată.']
+  ['Server time limit','With a 120 ms limit, MariaDB stopped the slow query with code 1969. The same session could roll back the transaction. The driver also preserved an existing 75 ms limit.'],
+  ['Client timeout','When the response arrived too late, the client abandoned the connection. The pool supplied a new session for the next request.'],
+  ['InnoDB lock contention','Two transactions requested the same row. On code 1205 the driver retired the affected session. MariaDB rolled back its previous write.']
 ]
 function integritySection(){
-  return title('03','Protecții pentru tranzacții')+
-    '<p class="lead">Am reprodus trei probleme cu versiunea 0.3.0 pe MariaDB 12.1.2 și am verificat rezultatul pe versiunea curentă.</p>'+
+  return title('03','Transaction safeguards')+
+    '<p class="lead">We reproduced three problems in version 0.3.0 on MariaDB 12.1.2 and checked each case again with version 0.4.0.</p>'+
     '<div class="findings">'+casesTx.map(([title,before,after])=>'<div><h3>'+title+'</h3><p>'+before+' '+after+'</p></div>').join('')+'</div>'+
-    '<div class="callout"><h3>Când se pierde confirmarea unei scrieri</h3><p>'+requestText+'</p></div>'+note(requestScope)+
-    title('04','Trei erori cu efecte diferite')+
+    '<div class="callout"><h3>When a write acknowledgment is lost</h3><p>'+requestText+'</p></div>'+note(requestScope)+
+    title('04','Three failures with different outcomes')+
     '<div class="findings tight">'+timeouts.map(([title,outcome])=>'<div><h3>'+title+'</h3><p>'+outcome+'</p></div>').join('')+'</div>'+
-    note('Înainte de reutilizare, am verificat separat baza selectată, variabilele de sesiune, fusul orar, blocările nominale, tabelele temporare și ultimul ID inserat. Testele au folosit InnoDB pe aceeași mașină.')
+    note('Before reusing a session, we checked the selected database, session variables, time zone, named locks, temporary tables, and last insert ID. The tests used local InnoDB tables.')
 }
 const branding='<div class="brand"><div><span class="mark"></span>Blood <b>0.4.0</b> <span>/</span> MariaDB</div><span>Windows x64 · '+dateLabel+'</span></div>'
 const sections=[blobSection,speedSection,stableSection]
 const panels=links.map(link=>'<div data-view="'+link+'" '+(link==='tls'?'hidden':'')+'>'+sections.map(fn=>'<section>'+fn(link)+'</section>').join('')+'</div>').join('')
-const pages=sections.flatMap((fn,i)=>links.map(link=>({title:['Transferuri binare','Interogări și conectări','Stabilitate și memorie'][i]+' · '+label(link),body:fn(link)})))
-pages.unshift({title:'Pool și reporniri',body:operationsSection()},{title:'Integritatea datelor',body:integritySection()})
-pages.push({title:'Resurse Windows',body:resourceSection()})
-pages.push({title:'Conectări individuale',body:attemptsSection()})
-pages.push({title:'Validarea driverului',body:verificationSection()})
+const pages=sections.flatMap((fn,i)=>links.map(link=>({title:['Binary transfers','Queries and connections','Stability and memory'][i]+' · '+label(link),body:fn(link)})))
+pages.unshift({title:'Pool and restarts',body:operationsSection()},{title:'Data integrity',body:integritySection()})
+pages.push({title:'Windows resources',body:resourceSection()})
+pages.push({title:'Connection attempts',body:attemptsSection()})
+pages.push({title:'Driver validation',body:verificationSection()})
 const printable=pages.map((p,i)=>'<article>'+branding+'<div class="pager">'+p.title+'<span>'+(i+1)+' / '+pages.length+'</span></div>'+p.body+'</article>').join('')
 const css=readFileSync(join(here,'report.css'),'utf8')
-const html='<!doctype html><html lang="ro"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Blood 0.4.0 pentru MariaDB · rezultate locale</title><style>'+css+'</style></head><body>'+
-  '<main>'+branding+'<header><h1>MariaDB în Blood</h1><p>Tranzacții întrerupte, conexiuni refolosite și măsurători comparative cu Node.js și Rust.</p></header>'+
-  '<nav class="jump" aria-label="Secțiuni"><a href="#pool">Conexiuni</a><a href="#tranzactii">Tranzacții</a><a href="#viteza">Viteză și memorie</a><a href="#resurse">Resurse Windows</a><a href="#verificare">Testele pe server</a></nav>'+
-  '<section id="pool">'+operationsSection()+'</section><section id="tranzactii">'+integritySection()+'</section>'+
-  '<div id="viteza"><h2>Viteză și memorie</h2><p>Alege tipul conexiunii pentru a compara transferul BLOB, interogările și stabilitatea.</p></div>'+
-  '<nav aria-label="Transport"><div><button type="button" aria-pressed="true" data-link="tcp">TCP local</button><button type="button" aria-pressed="false" data-link="tls">TLS 1.3</button></div><a href="#verificare">Rezultatele testelor ↓</a></nav>'+
-  '<div id="state" class="sr" aria-live="polite"></div>'+panels+'<section id="resurse">'+resourceSection()+'</section><section id="verificare">'+attemptsSection()+'</section><section>'+verificationSection()+'</section>'+
-  '<footer>Documentație <a href="https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2">RAM în Windows</a><a href="https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit">Commit implicit</a><a href="https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/aborting-statements">Timp de execuție</a><a href="https://github.com/anomalyco/blood/blob/v0.0.28/README.md">Blood 0.0.28</a><a href="https://mariadb.com/docs/server/reference/clientserver-protocol/3-binary-protocol-prepared-statements/com_stmt_send_long_data">Transfer BLOB</a><a href="https://mariadb.com/docs/server/reference/plugins/authentication-plugins/authentication-plugin-parsec">PARSEC</a></footer></main>'+
-  '<div class="print">'+printable+'</div><script>for(const b of document.querySelectorAll("button[data-link]"))b.addEventListener("click",()=>{for(const t of document.querySelectorAll("button[data-link]"))t.setAttribute("aria-pressed",String(t===b));for(const p of document.querySelectorAll("[data-view]"))p.hidden=p.dataset.view!==b.dataset.link;document.getElementById("state").textContent="Rezultate pentru "+b.textContent})</script></body></html>'
+const html='<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Blood MariaDB 0.4.0 · Local test results</title><style>'+css+'</style></head><body>'+
+  '<main>'+branding+'<header><h1>MariaDB in Blood</h1><p>Transaction recovery, connection reuse, and performance comparisons with Node.js and Rust.</p></header>'+
+  '<nav class="jump" aria-label="Report sections"><a href="#pool">Connections</a><a href="#transactions">Transactions</a><a href="#performance">Speed and memory</a><a href="#resources">Windows resources</a><a href="#verification">Server tests</a></nav>'+
+  '<section id="pool">'+operationsSection()+'</section><section id="transactions">'+integritySection()+'</section>'+
+  '<div id="performance"><h2>Speed and memory</h2><p>Choose a transport to compare BLOB transfers, query performance, and stability.</p></div>'+
+  '<nav aria-label="Transport"><div><button type="button" aria-pressed="true" data-link="tcp">Local TCP</button><button type="button" aria-pressed="false" data-link="tls">TLS 1.3</button></div><a href="#verification">Test results ↓</a></nav>'+
+  '<div id="state" class="sr" aria-live="polite"></div>'+panels+'<section id="resources">'+resourceSection()+'</section><section id="verification">'+attemptsSection()+'</section><section>'+verificationSection()+'</section>'+
+  '<footer>References <a href="https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2">Windows memory</a><a href="https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit">Implicit commits</a><a href="https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/aborting-statements">Statement timeouts</a><a href="https://github.com/anomalyco/blood/blob/v0.0.28/README.md">Blood 0.0.28</a><a href="https://mariadb.com/docs/server/reference/clientserver-protocol/3-binary-protocol-prepared-statements/com_stmt_send_long_data">BLOB transfers</a><a href="https://mariadb.com/docs/server/reference/plugins/authentication-plugins/authentication-plugin-parsec">PARSEC</a></footer></main>'+
+  '<div class="print">'+printable+'</div><script>for(const b of document.querySelectorAll("button[data-link]"))b.addEventListener("click",()=>{for(const t of document.querySelectorAll("button[data-link]"))t.setAttribute("aria-pressed",String(t===b));for(const p of document.querySelectorAll("[data-view]"))p.hidden=p.dataset.view!==b.dataset.link;document.getElementById("state").textContent="Showing results for "+b.textContent})</script></body></html>'
 check.ok(!html.includes('NaN') && !html.includes('undefined'))
-writeFileSync(join(output,'raport.html'),html)
-const mdTable=(headers,rows)=>[headers,headers.map((_,i)=>i&&headers[0]!=='Caz'?'---:':'---'),...rows].map(r=>'| '+r.join(' | ')+' |').join('\n')
-const md=['# Blood 0.4.0 pentru MariaDB','[Raport interactiv](raport.html) · [PDF](raport.pdf) · [Ghidul driverului](blood/GHID.md)',
-  'Date locale pe Windows x64, cu MariaDB 12.1.2. Testele funcționale acoperă încă două versiuni de server. Driverul rămâne experimental.',
-  '## Opt lucrători pe două conexiuni',
+writeFileSync(join(output,'report.html'),html)
+const mdTable=(headers,rows)=>[headers,headers.map((_,i)=>i&&headers[0]!=='Case'?'---:':'---'),...rows].map(r=>'| '+r.join(' | ')+' |').join('\n')
+const md=['# Blood MariaDB 0.4.0 test results','[Interactive report](report.html) · [PDF](report.pdf) · [Driver guide](blood/GUIDE.md) · [Methodology](README.md)',
+  'Local measurements on Windows x64 with MariaDB 12.1.2. Functional tests also cover two other server versions. The driver remains experimental.',
+  '## Eight workers sharing two connections',
   policySummary,
   mdTable(pressureHeads,pressureRows),
-  'Timpul măsurat până la obținerea unei conexiuni include așteptarea, verificarea conexiunii sau deschiderea ei. Pentru p95 și p99 am folosit mediana percentilelor din trei runde. Fiecare rundă include 4.000 de preluări.',
-  '## Reporniri controlate',
+  'Checkout time includes waiting and validating or opening a connection. The p95 and p99 values are medians of the percentiles for three rounds of 4,000 checkouts each.',
+  '## Controlled restarts',
   restartSummary,
   mdTable(restartHeads,restartRows),
   restartTiming,
   downtime,
-  '## Tranzacții și confirmări pierdute',
-  mdTable(['Caz','0.3.0','0.4.0'],casesTx),
+  '## Transactions and lost acknowledgments',
+  mdTable(['Case','0.3.0','0.4.0'],casesTx),
   requestText,requestScope,
-  mdTable(['Caz','Efect măsurat'],timeouts),
-  'Vezi [ghidul de operare](blood/OPERARE.md) și [exemplul verificat de reconciliere](blood/request_tests.blood). Pe o instanță separată de MariaDB 12.1.2 au trecut [toate cele nouă teste extrase din documentație](results/guides/tests.txt).',
-  '## Transfer de 1 MiB',
-  'Fiecare operație trimite 1 MiB și verifică integral rezultatul de 1 MiB. Mediane din '+get('blood040','tcp').runs+' runde per combinație. În fiecare rundă s-au executat 10 operații de încălzire și 100 măsurate. RAM este mediana vârfurilor de memorie rezidentă. p95 este mediana valorilor p95 din runde.',
-  mdTable(['Client','TCP/s','p95 TCP (ms)','RAM (MiB)','TLS/s','p95 TLS (ms)','RAM TLS (MiB)'],clients.map(k=>[names[k],...links.flatMap(l=>{const x=get(k,l);return [n(x.ops,1),n(x.p95,2),n(x.rss,2)]})])),
-  ...links.map(l=>{const x=get('blood040',l),y=get('blood030',l);return label(l)+' · Viteză '+signed(delta(x.ops,y.ops))+'%, RAM '+signed(delta(x.rss,y.rss))+'% pentru Blood 0.4.0 față de 0.3.0. Intervalul de viteză al versiunii noi a fost '+n(x.low,1)+'–'+n(x.high,1)+' transferuri/s.'}),
-  mdTable(['Variantă Blood 0.4.0','TCP/s','TLS/s'],variants.map(([id,t])=>[t,...links.map(l=>n(get(id,l).ops,1))])),
+  mdTable(['Case','Observed behavior'],timeouts),
+  'See the [operations guide](blood/OPERATIONS.md) and [tested request reconciliation example](blood/request_tests.blood). All [nine documentation examples](results/guides/tests.txt) passed on a separate MariaDB 12.1.2 instance.',
+  '## 1 MiB transfers',
+  'Each operation sends 1 MiB and verifies the entire 1 MiB reply. Figures are medians from '+get('blood040','tcp').runs+' rounds per configuration, each with 10 warm-up and 100 timed transfers. RAM is the median peak resident memory per process. The p95 column shows the median of the per-round 95th percentiles.',
+  mdTable(['Client','TCP/s','TCP p95 (ms)','TCP RAM (MiB)','TLS/s','TLS p95 (ms)','TLS RAM (MiB)'],clients.map(k=>[names[k],...links.flatMap(l=>{const x=get(k,l);return [n(x.ops,1),n(x.p95,2),n(x.rss,2)]})])),
+  ...links.map(l=>{const x=get('blood040',l),y=get('blood030',l);return label(l)+' · Throughput changed by '+signed(delta(x.ops,y.ops))+'% and peak RAM by '+signed(delta(x.rss,y.rss))+'% in Blood 0.4.0 compared with 0.3.0. Throughput for 0.4.0 ranged from '+n(x.low,1)+' to '+n(x.high,1)+' transfers/s.'}),
+  mdTable(['Blood 0.4.0 variant','TCP/s','TLS/s'],variants.map(([id,t])=>[t,...links.map(l=>n(get(id,l).ops,1))])),
   ...links.map(splitEffect),
-  'Pe TCP, trimiterea separată evită formarea unei singure comenzi mari. Pe TLS, ambele variante sunt oricum împărțite în înregistrări criptate. Diferențele dintre cele două transporturi trebuie evaluate cu datele și rețeaua aplicației. Pentru a dezactiva trimiterea separată setează `long_data_threshold = 0`.',
-  '## Operații pe secundă',
-  ...links.flatMap(l=>['### '+label(l),mdTable(['Scenariu',...speedClients.map(c=>names[c])],cases.map(([id,t])=>[t,...speedClients.map(c=>n(metric(c,l,id).ops))]))]),
-  'Mediane pe '+metric('blood040','tcp','connect_close').runs+' runde. O citire de 1.000 de rânduri reprezintă o singură operație. Pentru clienții de referință s-au folosit conturi native.',
+  'On TCP, sending the BLOB separately avoids building a single large command. On TLS, both variants are split into encrypted records. Measure both approaches with your application data and network. Set `long_data_threshold = 0` to disable separate transfers.',
+  '## Operations per second',
+  ...links.flatMap(l=>['### '+label(l),mdTable(['Scenario',...speedClients.map(c=>names[c])],cases.map(([id,t])=>[t,...speedClients.map(c=>n(metric(c,l,id).ops))]))]),
+  'Medians from '+metric('blood040','tcp','connect_close').runs+' rounds. Reading and checking 1,000 rows counts as one operation. The reference clients used native accounts.',
   ...(interruption?[interruption]:[]),
-  '### Autentificare în Blood',
-  mdTable(['Cont','Conectări/s TCP','p95 TCP (ms)','Conectări/s TLS','p95 TLS (ms)'],people.slice(0,3).map((w,i)=>[names[w],...links.flatMap(l=>{const x=metric(i?w:'blood040',l,'connect_close');return [n(x.ops,1),n(x.p95,2)]})])),
-  '## Stabilitate timp de 10 minute',
-  'Zece procese, câte 600.000 de citiri, în total '+n(soak.reads)+' de citiri verificate. Serverul a înregistrat '+n(soak.executions)+' execuții pregătite, '+n(soak.commits)+' COMMIT și '+n(soak.rollbacks)+' ROLLBACK, fără autentificări sau conexiuni abandonate. În plus față de citiri au fost verificate '+n(soak.blobs)+' transferuri binare de 1 MiB. Serverul a avut un vârf de '+n(soak.serverPeak,2)+' MiB RAM.',
-  mdTable(['Proces','Transport','RAM mediană','RAM de vârf','Privat minutul 2','Privat minutul 10','Δ privat'],links.flatMap(l=>people.map(c=>{const x=soak.clients[c+'-'+l];return [names[c],label(l),n(x.rss,2),n(x.peak,2),n(x.early,2),n(x.late,2),signed(x.change,2)]}))),
-  'Toate valorile de memorie sunt în MiB. Coloanele de memorie privată folosesc mediana angajamentului privat din fiecare minut indicat. Testul s-a desfășurat la ritm fix. O observație de zece minute nu poate exclude o pierdere lentă de memorie.',
-  '## Pool după câte un transfer de 1 MiB pe sesiune',
-  mdTable(['Transport','Sesiuni','Buffere active','Buffere în repaus','RAM activă','RAM în repaus'],links.flatMap(l=>[1,8,16].map(k=>{const x=pool[l+'-'+k];return [label(l),k,n(x.heldBuffers,2),n(x.idleBuffers,2),n(x.held,2),n(x.idle,2)]}))),
-  '## Memorie privată și resurse Windows',
+  '### Authentication in Blood',
+  mdTable(['Account','TCP connections/s','TCP p95 (ms)','TLS connections/s','TLS p95 (ms)'],people.slice(0,3).map((w,i)=>[names[w],...links.flatMap(l=>{const x=metric(i?w:'blood040',l,'connect_close');return [n(x.ops,1),n(x.p95,2)]})])),
+  '## Ten-minute stability test',
+  'Ten processes each verified 600,000 reads, for a total of '+n(soak.reads)+' reads. The server recorded '+n(soak.executions)+' prepared executions, '+n(soak.commits)+' commits, and '+n(soak.rollbacks)+' rollbacks with no aborted clients or connections. The clients also verified '+n(soak.blobs)+' binary transfers of 1 MiB each. Server memory peaked at '+n(soak.serverPeak,2)+' MiB.',
+  mdTable(['Process','Transport','Median RAM','Peak RAM','Private, minute 2','Private, minute 10','Private Δ'],links.flatMap(l=>people.map(c=>{const x=soak.clients[c+'-'+l];return [names[c],label(l),n(x.rss,2),n(x.peak,2),n(x.early,2),n(x.late,2),signed(x.change,2)]}))),
+  'All memory measurements are in MiB. The private memory columns use the median committed private memory for each indicated minute. The test ran at a fixed rate. A ten-minute observation cannot rule out a slow memory leak.',
+  '## Pool memory after one 1 MiB transfer per session',
+  mdTable(['Transport','Sessions','Active buffers','Idle buffers','Active RAM','Idle RAM'],links.flatMap(l=>[1,8,16].map(k=>{const x=pool[l+'-'+k];return [label(l),k,n(x.heldBuffers,2),n(x.idleBuffers,2),n(x.held,2),n(x.idle,2)]}))),
+  '## Private memory and Windows resources',
   mdTable(resourceHeads,resourceRows),
   privateDescription,cpuDescription,
-  '## Conectări repetate fără reluare',
-  'Au reușit '+n(attemptSum)+' din 6.500 de conectări. Contorul de pe server exclude interogările de control. Timpii includ fiecare încercare, reușită sau eșuată.',
+  '## Repeated connections without retries',
+  'Of 6,500 attempts, '+n(attemptSum)+' succeeded. The server counts exclude control connections. Timings include each attempt, successful or otherwise.',
   mdTable(attemptHeaders,attemptRows()),
   '### '+previousTitle,previousDial,currentDial,previousBlob,
-  '## Verificări și revenire după erori',
-  mdTable(['MariaDB','Teste trecute','Dintre care pe server','Conectări separate'],tests.map(t=>[t.version,t.count,t.live,t.probes])),
-  mdTable(['Scenariu','Recuperări','Mediană (ms)','p95 (ms)'],links.flatMap(l=>['stale_recovery','timeout_recovery'].map((k,i)=>{const a=recovery[l+'-'+k];return [(i?'Timp depășit':'Sesiune expirată')+' · '+label(l),a.n,n(a.median,2),n(a.p95,2)]}))),
-  'Toate cele 77 de teste pe 12.1.2 au trecut și în modurile de protecție a memoriei guard și guard=underflow. La pierderea confirmării după COMMIT, observatorul a găsit o singură actualizare. În acest caz, verifică rezultatul pe o sesiune nouă înaintea oricărei reluări. Vezi [testele](blood/TESTING.md) și [metoda de măsurare](README.md). [Blood 0.0.28](https://github.com/anomalyco/blood/blob/v0.0.28/README.md) recomandă evitarea criptografiei și TLS în producție.']
-writeFileSync(join(output,'REZULTATE.md'),md.join('\n\n')+'\n')
+  '## Compatibility and recovery',
+  mdTable(['MariaDB','Tests passed','Live subset','Separate probes'],tests.map(t=>[t.version,t.count,t.live,t.probes])),
+  mdTable(['Scenario','Recoveries','Median (ms)','p95 (ms)'],links.flatMap(l=>['stale_recovery','timeout_recovery'].map((k,i)=>{const a=recovery[l+'-'+k];return [(i?'Command timeout':'Expired session')+' · '+label(l),a.n,n(a.median,2),n(a.p95,2)]}))),
+  'All 77 tests on MariaDB 12.1.2 also passed with `guard` and `guard=underflow`. After the COMMIT reply was lost, a separate observer saw one update. Verify the effect on a new session before retrying. See the [driver tests](blood/TESTING.md) and [measurement methods](README.md). The [Blood 0.0.28 maintainers](https://github.com/anomalyco/blood/blob/v0.0.28/README.md) advise against production use of their unaudited cryptography and TLS.']
+writeFileSync(join(output,'RESULTS.md'),md.join('\n\n')+'\n')

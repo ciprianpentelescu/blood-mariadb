@@ -82,7 +82,7 @@ rollback from another connection. None of these hooks are selected in
 normal operation.
 
 In PowerShell, after setting the credentials and database as described in
-[the guide](GHID.md), set the test options before invoking Blood.
+[the guide](GUIDE.md), set the test options before invoking Blood.
 
 ```powershell
 $env:BLOOD_MARIA_LIVE = '1'

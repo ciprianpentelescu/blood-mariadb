@@ -1,6 +1,6 @@
 # blood-mariadb 0.3.0
 
-A MariaDB client and `sql.Db` adapter written in Blood. [Ghid în română](GHID.md)
+A MariaDB client and `sql.Db` adapter written in Blood. [Getting started](GUIDE.md)
 
 The driver speaks MariaDB's binary protocol directly over TCP. Its only package
 dependencies are Blood's `sql`, `tls` and `tls.io`. It uses no FFI, subprocesses,
@@ -44,7 +44,7 @@ let cfg = mariadb.Config { user, password, database }
 provide { mariadb.Local, mariadb.Open(cfg) } {
     let count = sql.scalar<i64>(
         "SELECT COUNT(*) FROM customers WHERE city = ?",
-        [sql.text("Iași")],
+        [sql.text("San José")],
     )?
     let id = mariadb.Session.server_id()
 }

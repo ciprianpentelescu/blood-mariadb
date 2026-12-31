@@ -108,7 +108,7 @@ expiration using Blood's test clock. [Reuse cases](reuse_tests.blood)
 exercise a failed reset and a dead idle socket against MariaDB.
 
 In PowerShell, after setting the credentials and database as described in
-[the guide](GHID.md), set the test options before invoking Blood.
+[the guide](GUIDE.md), set the test options before invoking Blood.
 
 ```powershell
 $env:BLOOD_MARIA_LIVE = '1'

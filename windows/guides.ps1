@@ -28,8 +28,8 @@ function Read-CodeBlocks([string]$Doc,[int]$Expected) {
     foreach($m in $blocks){$m.Groups[1].Value}
 }
 $readme=@(Read-CodeBlocks 'README.md' 6)
-$guide=@(Read-CodeBlocks 'GHID.md' 3)
-$ops=@(Read-CodeBlocks 'OPERARE.md' 1)
+$guide=@(Read-CodeBlocks 'GUIDE.md' 3)
+$ops=@(Read-CodeBlocks 'OPERATIONS.md' 1)
 $common=@'
 if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { fail sql.Error.Usage }
 let port = std.num.parse_u64(std.sys.Env.var("MARIADB_PORT") ?? fail sql.Error.Usage) catch { _ => fail sql.Error.Usage }
@@ -75,12 +75,12 @@ $checks=@(
     $guide[0]
     New-DocQuery 'count and UTF8 city' $readme[0] @'
     let _ = sql.exec("CREATE TEMPORARY TABLE customers(city VARCHAR(64))", [])?
-    let _ = sql.exec("INSERT INTO customers VALUES (CONVERT(0x4961C89969 USING utf8mb4)), ('Cluj')", [])?
+    let _ = sql.exec("INSERT INTO customers VALUES (CONVERT(0x53616E204A6F73C3A9 USING utf8mb4)), ('Leeds')", [])?
 '@ -Assert '    assert id > 0 && count == 1'
     New-DocQuery 'derive and row' $guide[1] @'
-    let _ = sql.exec("CREATE TEMPORARY TABLE clienti(id BIGINT, nume VARCHAR(64))", [])?
-    let _ = sql.exec("INSERT INTO clienti VALUES (42,'Liviu')", [])?
-'@ -Assert '    assert client.id == 42 && client.nume == "Liviu"'
+    let _ = sql.exec("CREATE TEMPORARY TABLE customers(id BIGINT, name VARCHAR(64))", [])?
+    let _ = sql.exec("INSERT INTO customers VALUES (42,'Alex')", [])?
+'@ -Assert '    assert customer.id == 42 && customer.name == "Alex"'
     New-DocCheck 'TLS with the local CA' ('let ca_pem = std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage'+[char]10+$readme[1].Replace('host: "db.example.org",','host: "localhost", port: port.to_u16(),'))
     New-DocCheck 'commit job' @"
 $conf
@@ -93,8 +93,8 @@ $($readme[2])
     New-DocCheck 'immediate checkout' ($conf+[char]10+$readme[3].Replace('let stats = pool.stats()',('let stats = pool.stats()'+[char]10+'    assert stats.open == 1 && stats.idle == 1')))
     New-DocCheck 'bounded pool' ($conf+[char]10+$readme[4]+[char]10+'assert stats.open == 1 && counters.created == 1 && retired == 0') 'mariadb.Local'
     New-DocBlob 'README binary value' $readme[5] 'data' 'echo'
-    New-DocBlob 'GHID binary value' $guide[2] 'date' 'rezultat'
-    New-DocCheck 'Romanian operations manual' ($ops[0].Replace('user, password, database,','user, password, database, port: port.to_u16(),'))
+    New-DocBlob 'GUIDE binary value' $guide[2] 'payload' 'result'
+    New-DocCheck 'operations guide' ($ops[0].Replace('user, password, database,','user, password, database, port: port.to_u16(),'))
 )
 $tests=($checks -join ([string][char]10+[char]10)).Replace([string][char]13,'')+[char]10
 [IO.File]::WriteAllText("$src\example\verified.blood",$tests,[Text.UTF8Encoding]::new($false))

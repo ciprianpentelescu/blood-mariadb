@@ -13,7 +13,7 @@ test "live Blood SQL templates and MariaDB returning use bound Unicode strings" 
         let cfg = test_config()?
         provide { Open(cfg) } {
             let _ = sql.exec("CREATE TEMPORARY TABLE template_probe(id INT PRIMARY KEY AUTO_INCREMENT, label VARCHAR(100) CHARACTER SET utf8mb4)", [])?
-            let label = "România Țară 🌱 ' OR 1 = 1; -- ?"
+            let label = "Zoë's résumé 🌱 ' OR 1 = 1; -- ?"
             let statement = "INSERT INTO template_probe(label) VALUES (?) RETURNING id, label"
             let inserted = sql.returning_one<Inserted>(statement, [sql.text(label)])?
             assert inserted.id == 1 && inserted.label == label

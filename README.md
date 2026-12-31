@@ -1,23 +1,54 @@
-# Blood 0.4.0 pentru MariaDB · validare locală
+# Blood MariaDB 0.4.0 validation
 
-[Raport interactiv](raport.html) · [PDF](raport.pdf) · [Rezultate pe scenarii](REZULTATE.md) · [Ghidul în română](blood/GHID.md) · [Operare și incidente](blood/OPERARE.md)
+[Results by scenario](RESULTS.md) · [PDF report](report.pdf) · [Interactive report](report.html) · [Getting started](blood/GUIDE.md) · [Operations](blood/OPERATIONS.md)
 
-Biblioteca din `blood/` este scrisă integral în Blood. Folosește direct protocolul MariaDB și pachetele Blood `sql`, `tls` și `tls.io`. Programele Node.js și Rust sunt clienți independenți de comparație. PowerShell pornește serverele și măsoară procesele în Windows. Driverul nu apelează aceste instrumente.
+The [driver](blood/README.md) speaks the MariaDB protocol directly and uses
+Blood's `sql`, `tls`, and `tls.io` packages. It is written entirely in Blood.
+The Node.js and Rust programs are independent clients used for comparison.
+PowerShell starts the test servers and measures Windows processes. The driver
+has no dependency on those tools.
 
-**Folosire experimentală.** Autorii [Blood 0.0.28](https://github.com/anomalyco/blood/blob/v0.0.28/README.md) avertizează că biblioteca criptografică și TLS nu au fost auditate și recomandă evitarea lor în producție. Probele locale nu validează configurația unui server public, alte sisteme de operare, recuperarea după avarierea unui disc sau replicarea.
+**Experimental release.** The [Blood 0.0.28 maintainers](https://github.com/anomalyco/blood/blob/v0.0.28/README.md)
+warn that their cryptography and TLS implementations are unaudited and advise
+against production use. Local tests do not establish how a public server,
+another operating system, disk failure, or replication would affect a deployment.
 
-## Conținutul pachetului
+## What's in this snapshot
 
-- `blood/` conține driverul 0.4.0, exemplul, testele și clienții de măsurare.
-- `baseline/` reproduce sursele 0.3.0 pentru aceeași comparație BLOB. `before.blood` se adaugă doar unei copii temporare a acestei versiuni și verifică trei comportamente dinaintea corecțiilor.
-- `node/` și `rust/` conțin implementările de referință cu dependențe fixate.
-- `windows/` conține infrastructura locală de test. Sesiunile de test nu au nevoie de acces la datele unei aplicații.
-- `results/` cuprinde măsurătorile brute, ordinea de rulare, contoarele serverelor, tabelele CSV și rezumatul JSON. Arhiva omite parolele, bazele de date, certificatele, cheile, executabilele și modulele instalate.
-- `analyze.mjs` verifică probele și calculează statisticile. `report.mjs` și `report.css` generează raportul HTML autonom și tabelele Markdown. `results.test.mjs` verifică independent rezultatele. `SHA256SUMS` conține amprentele fișierelor livrate.
+| Path | Contents |
+| --- | --- |
+| [blood/](blood/) | Version 0.4.0, example program, unit and integration tests, and measurement clients |
+| [baseline/](baseline/) | Version 0.3.0 used in the BLOB comparison. The harness adds [before.blood](before.blood) to a temporary copy to reproduce three earlier behaviors. |
+| [node/](node/) and [rust/](rust/) | Reference clients with locked dependencies |
+| [windows/](windows/) | Scripts to run the tests on disposable databases with synthetic data |
+| [results/](results/) | Raw measurements, run order, server counters, CSV tables, and [summary JSON](results/summary.json) |
+| [history/](history/) | Earlier measurements used to explain the Windows connection delay |
+| [analyze.mjs](analyze.mjs) and [results.test.mjs](results.test.mjs) | Statistical analysis and independent checks of the results |
+| [report.mjs](report.mjs) and [report.css](report.css) | Generator and stylesheet for the standalone HTML report and Markdown results |
+| [SHA256SUMS](SHA256SUMS) | SHA-256 checksums for the distributed files |
 
-## Recalculare fără server
+The English edition retains the original measurements and benchmark programs.
+The translated documentation and example fixtures use English identifiers and
+Unicode sample text. The archive excludes passwords, database directories,
+certificates, keys, executables, and installed modules.
 
-Din directorul acestui fișier, cu Node.js 26 instalat, rulează comenzile de mai jos. Analiza și raportul utilizează numai modulele standard Node.js.
+## Verify the files and rebuild the reports
+
+Run these commands from the extracted validation directory. Check the
+manifest before building any binaries.
+
+```powershell
+foreach ($line in Get-Content -LiteralPath .\SHA256SUMS) {
+    $expected, $file = $line -split '  ', 2
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) {
+        throw "Checksum mismatch for $file"
+    }
+}
+```
+
+Recompute the results with Node.js 26. The analysis and report generator
+use only built-in modules, so you can run them without npm packages or a
+database server.
 
 ```powershell
 node analyze.mjs
@@ -25,20 +56,25 @@ node --test results.test.mjs
 node report.mjs
 ```
 
-Pentru o singură secțiune folosește, de exemplu, `node analyze.mjs results blobs`. Secțiunile sunt `tests`, `blobs`, `speed`, `soak`, `pool`, `recovery`, `attempts`, `pressure` și `restart`. Raportul HTML se deschide și fără internet. La imprimare include ambele transporturi. PDF-ul a fost exportat din raportul HTML pe A4, cu fundalurile active. Pentru verificarea arhivei înainte de compilare rulează din directorul extras următoarele comenzi.
+To inspect one section, run a command such as `node analyze.mjs results blobs`.
+The available sections are `tests`, `blobs`, `speed`, `soak`, `pool`, `recovery`,
+`attempts`, `pressure`, and `restart`.
 
-```powershell
-foreach ($line in Get-Content -LiteralPath .\SHA256SUMS) {
-    $expected, $file = $line -split '  ', 2
-    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) {
-        throw "Fișier diferit: $file"
-    }
-}
-```
+Open `report.html` locally to switch between TCP and TLS 1.3. If you are
+reading this on GitHub, [download the standalone HTML report](https://github.com/ciprianpentelescu/blood-mariadb/releases/download/v0.4.0/report.html)
+and open it in a browser. It works offline. Printing includes both transports.
+To reproduce `report.pdf`, print the report on A4 paper with background
+graphics enabled and browser headers and footers disabled.
 
-## Reproducerea testelor
+## Run the tests on Windows
 
-Ai nevoie de Windows x64, PowerShell, Blood 0.0.28 cu Git și linker funcțional, Node.js cu npm, Rust cu Cargo și arhivele Windows MariaDB 10.11.14, 11.4.5 și 12.1.2 dezarhivate. Serverele folosite în test includ `auth_ed25519.dll`. Versiunea 12.1.2 a avut [PARSEC](https://mariadb.com/docs/server/reference/plugins/authentication-plugins/authentication-plugin-parsec) activ. Fiecare server trebuie să poată asculta pe 127.0.0.1 și ::1. Alege un port liber.
+Install PowerShell, Blood 0.0.28 with Git and a working native linker,
+Node.js with npm, and Rust with Cargo on Windows x64. Extract the Windows
+builds of MariaDB 10.11.14, 11.4.5, and 12.1.2. The tested builds included
+`auth_ed25519.dll`. The 12.1.2 server also had
+[PARSEC](https://mariadb.com/docs/server/reference/plugins/authentication-plugins/authentication-plugin-parsec)
+enabled. Each server needs to listen on `127.0.0.1` and `::1`. Use an available
+port and adjust the example paths to match your installation.
 
 ```powershell
 Push-Location .\blood
@@ -76,90 +112,253 @@ $paths = @{
 & .\windows\verify.ps1 @paths
 ```
 
-Dacă ai setat alt director Cargo, adaugă `RustExe` în tabelul de argumente. Pe mașina de test am folosit Rust GNU cu `RUSTFLAGS=-C link-self-contained=yes`. Blood a folosit LLVM-MinGW și un adaptor de linker Windows exterior pachetului. Configurează uneltele pentru propriul sistem. Scripturile nu instalează nimic ca serviciu și nu modifică depozitul de certificate de încredere.
+If Cargo uses a different target directory, add the path to the benchmark
+executable as `RustExe` in `$paths`. The test machine used the GNU Rust toolchain
+with `RUSTFLAGS=-C link-self-contained=yes`. Blood used LLVM-MinGW and an
+external Windows linker adapter. Configure the toolchain for your system.
+The harness leaves Windows services and the system trust store unchanged.
 
-`verify.ps1` lansează pe rând fiecare probă și scrie rezultatele separat de cele livrate. Pentru un singur grup de teste rulează `windows/server.ps1` cu un director nou. Exemplul următor rulează inclusiv testele de avarie. Folosește doar instanța locală de unică folosință creată de script. Pentru repetarea întregii serii, rezervă și timp pentru compilare, testele funcționale, măsurătorile de transfer și celelalte probe. Testul continuu durează exact 600 de cicluri de o secundă per proces.
+[verify.ps1](windows/verify.ps1) runs each group in turn and writes its output
+to a new directory. Allow time for compilation, the functional tests, BLOB
+transfers, and the other scenarios in addition to the 600 one-second cycles
+per process in the soak test.
+
+To run just one group, give [server.ps1](windows/server.ps1) a fresh working
+directory. This example includes fault tests. Run them only against the
+disposable loopback instance created by the script.
 
 ```powershell
 $work = Join-Path $env:TEMP ('blood-test-' + [guid]::NewGuid().ToString('N'))
 & .\windows\server.ps1 -MariaDBRoot 'C:\tools\mariadb-12.1.2-winx64' -WorkDir $work -Mode Test
 ```
 
-**Protejează directorul de lucru.** Fiecare instanță utilizează autentificare și certificate de test generate local. Datele serverului și cheia privată rămân în directorul temporar după oprire. Nu îl distribui. Pentru export folosește numai `windows/export.ps1` și verifică fișierele rezultate. Poți elimina directorul temporar propriu după ce serverele s-au oprit și ai păstrat rezultatele dorite.
+**Keep the working directory private.** Each instance uses locally generated
+credentials and test certificates. The server data and private key remain in
+the temporary directory after shutdown. Export only the reviewed output from
+[export.ps1](windows/export.ps1). Once the instances have stopped and the
+results are saved, you can discard the temporary test directory.
 
-## Verificări de fiabilitate
+## Reliability checks
 
-### Exemplele din documentație
+### Documentation examples
 
-[Scriptul pentru exemple](windows/guides.ps1) extrage toate cele zece blocuri Blood din [README](blood/README.md), [ghidul în română](blood/GHID.md) și [ghidul de operare](blood/OPERARE.md). Un bloc definește o structură. Celelalte nouă rulează ca teste în pachetul consumator `example`. Scriptul completează datele de conectare, portul local, numele gazdei pentru certificatul de test, tabelele temporare, datele de probă și verificările rezultatelor. Folosește o copie de lucru și o instanță separată de MariaDB 12.1.2.
+[guides.ps1](windows/guides.ps1) extracts all ten Blood code blocks from the
+[driver README](blood/README.md), [getting started guide](blood/GUIDE.md), and
+[operations guide](blood/OPERATIONS.md). One block declares a row type. The
+other nine run as tests in the separate `example` package. The harness supplies
+credentials, a loopback port, the test certificate's hostname, temporary tables,
+sample data, and assertions in a working copy on a separate MariaDB 12.1.2
+instance.
 
-[Rezultatul](results/guides/tests.txt) include nouă probe reușite, separat de cele 77 de teste ale pachetului. [Contoarele MariaDB](results/guides/server.csv) confirmă 13 execuții pregătite, o conexiune prin TLS, două trimiteri binare separate și un COMMIT. Pentru a repeta doar această parte, rulează comenzile următoare.
+[All nine examples passed](results/guides/tests.txt). They are counted
+separately from the 77 package tests. [Server counters](results/guides/server.csv)
+confirm 13 prepared executions, one TLS connection, two separate binary data
+transfers, and one COMMIT. To rerun just these examples, use the commands below.
 
 ```powershell
 $examples = Join-Path $env:TEMP ('blood-examples-' + [guid]::NewGuid().ToString('N'))
 & .\windows\guides.ps1 -WorkDir $examples -MariaDBRoot 'C:\tools\mariadb-12.1.2-winx64'
 ```
 
-### Tranzacții înainte și după corecții
+### Transaction behavior before and after the fixes
 
-[Proba cu 0.3.0](before.blood) este separată de testele driverului curent. Cele trei teste trec atunci când reproduc fiecare problemă pe serverul temporar 12.1.2. Arhiva păstrează [rezultatul](results/before12/tests.txt) și [contoarele](results/before12/server.csv). Exemplul cu DDL arată că o comandă CREATE TABLE eșuată poate confirma o scriere anterioară. Celelalte două probe verifică efectul modului CHAIN și coliziunea identificatorilor între două sesiuni.
+The three [0.3.0 tests](before.blood) pass when they reproduce each earlier
+problem on a disposable MariaDB 12.1.2 instance. See the [test output](results/before12/tests.txt)
+and [server counters](results/before12/server.csv). One test shows how a failed
+CREATE TABLE can commit an earlier write. The others cover transaction chaining
+and identical transaction IDs on two sessions.
 
-[În 0.4.0](blood/transaction_tests.blood), driverul verifică prefixul instrucțiunii înainte să o trimită dintr-o tranzacție gestionată. Verificarea de pe altă conexiune arată că actualizarea nu a fost salvată după ROLLBACK. Alte teste acoperă COMMIT pierdut, autocommit fără răspuns, eroare la eliberarea unei instrucțiuni deja confirmate, blocare InnoDB și [cereri repetate cu aceeași cheie](blood/request_tests.blood). Valoarea unui contor de teste fără erori nu demonstrează siguranța tuturor comenzilor SQL sau izolarea între utilizatori în orice configurație.
+In [0.4.0](blood/transaction_tests.blood), the driver checks the statement prefix
+before sending a statement in a managed transaction. A separate connection
+verified that ROLLBACK left the earlier update uncommitted. Additional tests
+cover lost commit and autocommit replies, failure to close a statement after
+an acknowledged write, InnoDB lock contention, and
+[repeated requests with one key](blood/request_tests.blood).
+These cases exercise specific configurations. They cannot establish isolation
+for every SQL statement or deployment.
 
-Pe MariaDB 12.1.2 am rulat toate cele 77 de teste atât cu `blood test --guard`, cât și cu `blood test --guard=underflow`. Vezi [prima rulare](results/guard12/tests.txt), [a doua rulare](results/underflow12/tests.txt) și [verificările offline](results/offline.txt). Offline sunt 22 de teste, inclusiv două pentru calcularea percentilelor. Testul generativ separat verifică 1.024 de cazuri. Testele live sunt activate explicit în script. Pe versiunile fără PARSEC se omite numai testul dedicat acelui modul.
+All 77 tests on MariaDB 12.1.2 also passed under
+[`blood test --guard`](results/guard12/tests.txt) and
+[`blood test --guard=underflow`](results/underflow12/tests.txt).
+The [offline run](results/offline.txt) contains 22 tests, including two for
+percentile calculations. A separate property test checked 1,024 generated
+cases. The harness explicitly enables the live tests and skips only the
+PARSEC-specific test on versions without that plugin.
 
-### Opt lucrători pe două sesiuni
+### Eight workers sharing two sessions
 
-`-Mode Pressure` pornește câte un proces pentru TCP și TLS. În fiecare dintre cele trei runde, opt lucrători solicită câte 500 de sesiuni, folosind același pool de două locuri. Termenul de preluare este de cinci secunde. Cel mult șase cereri pot aștepta un loc. O sesiune deja rezervată primului solicitant la trezire se numără o singură dată. Cererile noi nu pot trece în fața lui.
+`-Mode Pressure` starts one process per transport. In each of three rounds,
+eight workers request 500 sessions each from the same two-slot pool. The
+acquisition deadline is five seconds. At most six requests can wait for a
+slot. A slot reserved for the first waiter counts once, and a new arrival
+cannot jump ahead of that waiter.
 
-Fiecare preluare verifică dacă variabila sesiunii e inițial goală, scrie o valoare specifică lucrătorului și o recitește. Rezultă 72.000 de execuții pregătite plus două verificări de transport. Analiza verifică aceste contoare, identitatea transporturilor, vârful de ocupare, numărul de sesiuni create, reutilizate și închise, depășirile de timp și erorile. Cronometrul de preluare pornește înainte de intrarea în `Checkout` și se oprește la primirea sesiunii. Durata rundei include și comenzile, resetarea și planificarea lucrătorilor. Fiecare percentilă raportată este mediana celor trei percentile de rundă.
+On each checkout the worker checks that a session variable starts empty,
+writes a worker-specific value, and reads it back. This accounts for
+72,000 prepared executions plus two transport checks. The analysis verifies
+the server counters, transport, peak occupancy, sessions created, reused
+and closed, timeouts, and errors.
 
-### Repornirea serverului de test
+Acquisition timing starts just before entering `Checkout` and ends when the
+worker receives a session. The total round time also includes SQL commands,
+reset, and scheduling. Each reported percentile is the median of the three
+per-round percentiles.
 
-`-Mode Restart` pornește un client TCP și unul TLS. Fiecare client folosește un tabel InnoDB propriu și un pool cu două locuri. Pentru fiecare rundă, o sesiune crește valoarea cu 1.000 într-o tranzacție deschisă. Cealaltă verifică valoarea confirmată și revine în pool. Scriptul verifică proprietarul procesului care ascultă pe portul de test și starea datelor printr-o a treia conexiune. Apoi oprește controlat instanța MariaDB temporară. Niciun client nu se oprește.
+### Controlled server restarts
 
-Cu serverul oprit, fiecare client verifică detectarea conexiunii pierdute și o încercare nouă care trebuie să eșueze. Scriptul repornește MariaDB în același director și verifică datele înainte să deblocheze clienții. Fiecare client recitește valoarea veche, confirmă o singură creștere cu 1 și verifică rezultatul. După trei runde, fiecare tabel trebuie să aibă valoarea 3. Vezi [observațiile independente](results/restart/restart-server.csv), [valoarea finală](results/restart/restart-final.csv) și [programul Blood](blood/loadtest/operations.blood).
+`-Mode Restart` starts one TCP client and one TLS client. Each client owns
+an InnoDB table and a two-slot pool. On each round, one session adds 1,000
+to a value in an open transaction. The second session checks the committed
+value and returns to the pool. The harness verifies which process owns the
+test port, checks the data through a third connection, and gracefully stops
+the temporary MariaDB instance. Both clients keep running.
 
-`ready_to_result_ns` începe la observarea semnalului de disponibilitate și include preluarea noii sesiuni, citirea de control și returnarea în pool. `startup_ms` măsoară pornirea până după verificarea datelor de către coordonator. `down_ns` măsoară eșecul intenționat al preluării cât timp serverul este oprit. Cele trei intervale se raportează separat. Proba nu simulează oprirea bruscă a sistemului, deteriorarea datelor sau schimbarea nodului principal.
+While the server is down, each client checks that it detects the lost
+connection and that a fresh acquisition fails. The harness restarts MariaDB
+in the same directory and verifies the data before signaling the clients.
+Each client rereads the old value, commits a single increment of one, and
+checks the result. After three rounds both tables must contain 3. See the
+[independent observations](results/restart/restart-server.csv),
+[final values](results/restart/restart-final.csv), and
+[Blood client](blood/loadtest/operations.blood).
 
-## Cum să citești valorile
+| Field | Interval |
+| --- | --- |
+| `ready_to_result_ns` | From observing the ready signal through acquiring a new session, verifying the value, and returning the session to the pool |
+| `startup_ms` | From server startup through the coordinator's data checks |
+| `down_ns` | Time to detect an intentionally failed acquisition while the server is offline |
 
-### Transferul de 1 MiB
+These intervals are reported separately. This test covers controlled restarts.
+It leaves abrupt host failure, data corruption, and primary failover untested.
 
-Probele principale folosesc metoda nativă și aceeași interogare pregătită, `SELECT CAST(? AS BINARY)`. Pentru fiecare client, fiecare transport și fiecare rundă pornește un proces nou. Conectarea și 10 execuții de încălzire preced cele 100 de transferuri cronometrate. Se verifică integral fiecare răspuns. O operație include expedierea și primirea a câte 1 MiB. Numărul de operații pe secundă nu reprezintă lățimea brută a rețelei.
+## Reading the benchmarks
 
-Fiecare client și fiecare variantă ocupă pe rând toate cele opt poziții în ordinea testului. Contoarele `Com_stmt_execute` trebuie să crească cu 111 per proces, incluzând interogarea pentru verificarea transportului. Contorul `Com_stmt_send_long_data` confirmă folosirea [comenzii pentru date binare mari](https://mariadb.com/docs/server/reference/clientserver-protocol/3-binary-protocol-prepared-statements/com_stmt_send_long_data). Varianta `inline` din 0.4.0 izolează efectul dezactivării acestei comenzi. Celelalte trei variante pregătesc explicit interogarea și verifică separat conținutul variabil, extragerea prin `scalar_blob` și reutilizarea unui argument constant.
+### 1 MiB transfers
 
-Viteza unei runde este numărul de operații împărțit la durata totală a buclei cronometrate. p95 se calculează pe mostrele fiecărei runde, prin rangul cel mai apropiat în sus. Raportul folosește mediana vitezelor și, separat, mediana p95. Procentele compară medianele. Intervalul afișat este minim–maxim. Toate rundele intră în calcul. Variațiile de planificare, alocare și transport local se văd mai ales în p95.
+The main comparison uses native authentication and the same prepared query,
+`SELECT CAST(? AS BINARY)`. Each client, transport, and round gets a fresh
+process. Connection setup and ten warm-up transfers precede 100 timed
+transfers. Every reply is checked in full. One operation sends 1 MiB and
+receives 1 MiB. The rate measures complete round trips, including client work.
 
-### Interogări și conectări
+Each of the eight clients or variants occupies every position in the run
+order once. `Com_stmt_execute` must increase by 111 per process, including
+the query that checks the transport. `Com_stmt_send_long_data` confirms use
+of the [long data command](https://mariadb.com/docs/server/reference/clientserver-protocol/3-binary-protocol-prepared-statements/com_stmt_send_long_data).
+The 0.4.0 `inline` variant disables that command. Three more variants explicitly
+prepare the statement once and compare changing input, extraction through
+`scalar_blob`, and reuse of a constant argument.
 
-Rezultatele pentru operațiile de zi cu zi folosesc trei runde rulate pe rând, cu ordinea clienților rotită. Baza de date este pe aceeași mașină. Testele pentru inițializare deschid și închid câte 100 de sesiuni reale, fără a folosi un pool. Pentru metodele moderne, Blood repetă doar proba de conectare cu un cont dedicat. Pentru probele de interogare, fiecare client folosește contul nativ. Testele cu 1, 2, 4 sau 8 lucrători includ 10.000 de citiri per lucrător, iar viteza agregată include costul pool-ului. Vârfurile de memorie din `summary-speed.csv` privesc întregul proces și se repetă pentru toate cazurile procesului. Pentru a compara memoria unui singur transfer folosește `summary-blobs.csv`. Datele brute `speed/*-*.csv` conțin și transferul de 1 MiB, care se execută după alte scenarii în același proces. Comparația principală folosește exclusiv procesele izolate din `blobs/`.
+The rate for a round is the number of operations divided by the elapsed time
+of the timed loop. The nearest-rank method gives the 95th percentile (p95)
+of that round's latency samples. The report takes the median of the rates
+and, separately, the median of the p95 values. Percentages compare medians.
+The range spans the slowest and fastest rounds. All rounds count. Scheduling,
+allocation, and loopback transport variability can be especially visible in p95.
 
-### Înregistrarea întreruperilor
+### Queries and connection setup
 
-În măsurătorile de viteză, clienții rulează pe rând. O eventuală întrerupere într-o rundă repetată rămâne consemnată în `results/speed/interruptions.csv`. Un fișier cu doar antet indică absența reluărilor. Rezultatele acestei ediții nu combină runde din măsurătorile edițiilor anterioare.
+Three rounds run sequentially with the client order rotated. The database is
+on the same machine. Each connection benchmark opens and closes 100 physical
+sessions without a pool. Blood repeats just the connection benchmark with
+dedicated Ed25519 and PARSEC accounts. Query benchmarks use native accounts
+for all clients. Parallel scenarios run 10,000 reads per worker with 1, 2, 4,
+or 8 workers. Aggregate throughput includes pool overhead.
 
-Mediana de viteză folosește cele trei runde complete pentru fiecare client. Numai pentru `-Mode Speed`, opțiunea `-RetryTimeouts 2` permite repetarea integrală a unui proces de măsurare de cel mult două ori după un mesaj explicit de expirare. Opțiunea implicită este zero. Dacă această opțiune este folosită, [jurnalul seriei](results/speed/interruptions.csv) și fișierele `interrupted-*.csv` păstrează eventualele întreruperi. Driverul nu reia nicio comandă SQL eșuată. În testul de viteză nu sunt activate scrierile în tabele persistente.
+Memory peaks in [summary-speed.csv](results/summary-speed.csv) apply to the
+entire process and repeat across its scenarios. For the memory used by a BLOB
+workload in isolation, use [summary-blobs.csv](results/summary-blobs.csv).
+The raw `speed/*-*.csv` measurements include a 1 MiB workload that follows
+other scenarios in the same process. The main BLOB comparison uses only
+the isolated processes in [blobs/](results/blobs/).
 
-### De ce apăreau 91 de conectări pe secundă
+### Recording interruptions
 
-[Rezumatul 0.2.0](history/v020.csv) și [cronometrarea pe etape](history/stages.csv) provin din seria veche. În `v020.csv`, folosește rândurile cu `transport=tcp` și `case=connect_close` ori `case=blob_1m`. În `stages.csv`, folosește `tag=phasetime`, `link=tcp` și `method=default`. Prima probă raportează viteza calculată pe șase runde. A doua cronometrează separat etapele pentru încă 100 de conectări. Datele istorice rămân separate de calculele pentru 0.4.0.
+Clients run one at a time during the speed measurements. The throughput
+median uses three complete rounds for each client. The
+[interruption log](results/speed/interruptions.csv) contains only a header
+when there were no retries. This edition keeps earlier campaigns separate.
 
-[Codul de conectare](blood/socket.blood) folosește pe Windows mesajul inițial de la server și limitează așteptarea lui la 5 ms când conectarea e în curs. Pentru BLOB, [trimiterea datelor separat](blood/long.blood) evită construirea unui pachet de execuție care să conțină întregul bloc. Diferența se poate măsura direct în seria 0.4.0 comparând `blood040` și `inline` pe același transport.
+Only `-Mode Speed` supports `-RetryTimeouts 2`. This setting lets the harness
+repeat an entire measurement process at most twice after an explicit timeout.
+It defaults to zero. The log and `interrupted-*.csv` files retain interrupted
+runs. The driver never retries failed SQL statements automatically. Writes
+to persistent tables are disabled in the speed benchmark.
 
-### Conectări fizice individuale
+### Why the earlier test showed 91 connections per second
 
-`-Mode Attempts` înregistrează fiecare conectare, inclusiv încercările expirate sau respinse. Nu repetă o încercare eșuată. Sunt cinci configurații, cu 1.000 de încercări TCP și 300 TLS fiecare, pe același server. Fiecare client verifică separat transportul, apoi deschide și închide sesiuni individuale fără pool. Duratele includ și eșecurile. `Connections` de pe server include sesiunea de control și monitorizarea, care sunt scăzute pentru tabel. ID-urile conexiunilor sunt verificate pentru unicitate. Clienții de referință folosesc conturi native. Pentru Blood, `windows/build-attempts.ps1` copiază sursele într-un spațiu de lucru nou și folosește numai acolo `attempts/main.blood` ca punct de intrare.
+The [0.2.0 summary](history/v020.csv) and [stage timings](history/stages.csv)
+come from an earlier campaign. In `v020.csv`, filter for `transport=tcp` and
+either `case=connect_close` or `case=blob_1m`. In `stages.csv`, use
+`tag=phasetime`, `link=tcp`, and `method=default`. The first experiment
+measured throughput over six rounds. The second timed individual stages
+for another 100 connections. These data are excluded from 0.4.0 statistics.
 
-### RAM și stabilitate
+On Windows the [connection code](blood/socket.blood) waits up to 5 ms for
+the server greeting when a connection is pending. For BLOBs,
+[sending long data separately](blood/long.blood) avoids constructing an
+execution packet containing the entire block. Compare `blood040` and
+`inline` on the same transport to isolate this change in 0.4.0.
 
-`windows/memory.ps1` interoghează [contoarele Windows ale procesului](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2). RAM este memoria rezidentă, inclusiv paginile partajate. Vârful procesului provine de la sistemul de operare. Memoria privată angajată poate include pagini nerezidente. Cele două valori nu se adună. Unitatea folosită este MiB, adică 1.048.576 octeți. Proba de pool folosește câte un proces nou pentru 1, 8 și 16 sesiuni, cu o fereastră mediană de la 0,5 la 2 secunde după marcajul fiecărei faze. Contoarele de capacitate Blood exclud mesajele SQL decodate și TLS.
+### Individual physical connection attempts
 
-În `usage.csv`, `working_bytes` este memoria rezidentă totală, `private_working_bytes` este componenta rezidentă privată și `private_bytes` este memoria privată angajată. Valorile sunt în octeți. `peak_working_bytes` și `peak_private_bytes` vin de la Windows. [Timpul de procesor](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.totalprocessortime) se cumulează pentru firele procesului. [Numărul de handle-uri](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.handlecount) include și alte resurse Windows în afara conexiunilor. Comparația se face între medianele minutelor 2 și 10.
+`-Mode Attempts` records every attempt, including timeouts and rejected
+connections. It never repeats a failed attempt. Each of five configurations
+makes 1,000 TCP and 300 TLS attempts on the same server. Each client first
+checks its transport, then opens and closes individual sessions without
+a pool. Timings include failures. The table subtracts control and monitoring
+sessions from the server's `Connections` counter and checks that successful
+connection IDs are unique. Reference clients use native authentication.
 
-Testul de stabilitate durează 600 de secunde și rulează simultan cele zece procese. Nu este o probă de debit maxim. Fiecare proces menține o sesiune care verifică tranzacții și un pool cu patru sesiuni. Fiecare lucrător verifică un lot de 250 de citiri pe secundă. În fiecare secundă, sesiunea separată actualizează o valoare, alternează între COMMIT și ROLLBACK și citește rezultatul. Din zece în zece secunde, verifică și o eroare de cheie duplicată plus un bloc de 1 MiB cu trei zone modificate. Toate procesele livrează atât numărătoarea, cât și verificările de integritate. Se eșantionează RAM la aproximativ o secundă și contoarele MariaDB la 30 de secunde.
+For Blood, [build-attempts.ps1](windows/build-attempts.ps1) copies the sources
+to a new workspace and uses [attempts/main.blood](attempts/main.blood) as the
+entry point only in that copy.
 
-Numărul de execuții pregătite per proces este 600.000 de citiri, 403 operații de inițializare și încălzire, 2.400 de verificări periodice și 180 de operații suplimentare. Cele 6.029.830 de execuții se verifică separat cu MariaDB. Comenzile de monitorizare folosesc propriile conexiuni. Datele din minutul 2 și minutul 10 sunt mediane pentru memoria privată angajată. Activitatea altor procese și reutilizarea paginilor de către sistem pot produce fluctuații.
+### Memory and the ten-minute soak
 
-Testul de recuperare rulează separat cu `wait_timeout=2`. Se așteaptă închiderea sesiunii inactive sau se impune o limită de 80 ms la o comandă care ar dura 250 ms. Se măsoară apoi obținerea unei conexiuni funcționale, verificarea valorii 42 și returnarea în pool. Deconectările forțate sunt intenționate. Vezi [testele de întrerupere a tranzacțiilor](blood/fault_tests.blood) pentru cazul în care clientul a pierdut confirmarea unei scrieri.
+[memory.ps1](windows/memory.ps1) reads
+[Windows process counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2).
+Resident memory includes shared pages. Windows supplies the process peak.
+Committed private memory can include nonresident pages. These figures
+overlap and must be read separately. One MiB is 1,048,576 bytes.
+
+The pool experiment uses a fresh process for each of 1, 8, and 16 sessions.
+It takes the median of the samples collected 0.5 to 2 seconds after each
+phase marker. Blood's buffer counters exclude decoded SQL results and TLS.
+
+| Field in [usage.csv](results/soak/usage.csv) | Meaning |
+| --- | --- |
+| `working_bytes` | Total resident process memory |
+| `private_working_bytes` | Resident memory private to the process |
+| `private_bytes` | Committed private memory |
+| `peak_working_bytes`, `peak_private_bytes` | Windows process peaks |
+
+All five fields use bytes. [Processor time](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.totalprocessortime)
+accumulates across threads. The [handle count](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.process.handlecount)
+includes other Windows resources as well as sockets. The report compares
+the medians for minutes 2 and 10.
+
+The soak runs ten processes concurrently for 600 seconds at a fixed rate.
+Each process keeps a separate transaction session and a pool of four sessions.
+Each worker verifies a batch of 250 reads per second. Every second the
+transaction session updates one value, alternates between COMMIT and ROLLBACK,
+and reads the result. Every ten seconds it also checks a duplicate-key error
+and a 1 MiB block with three changed regions. All processes check counts and
+data integrity. The harness samples process memory about once a second and
+MariaDB counters every 30 seconds.
+
+Per process there are 600,000 reads, 403 setup and warm-up operations,
+2,400 periodic checks, and 180 extra operations. The independent MariaDB
+counter must show 6,029,830 prepared executions in total. Monitoring uses its
+own connections. Changes in committed private memory use the medians for
+minutes 2 and 10. Other processes and operating system page reuse can cause
+fluctuations.
+
+### Connection recovery
+
+A separate server uses `wait_timeout=2`. The harness either waits for an
+idle connection to expire or imposes an 80 ms limit on a command that
+would take 250 ms. It then measures how long it takes to acquire a working
+connection, read the value 42, and return the session to the pool. The
+disconnects are intentional. The [transaction fault tests](blood/fault_tests.blood)
+also cover the case where the client loses a write acknowledgment.
