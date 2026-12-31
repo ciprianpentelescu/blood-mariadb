@@ -1,0 +1,3 @@
+# Preserve the archived file bytes for SHA256SUMS on Windows and Unix.
+* text=auto eol=lf
+windows/memory.ps1 -text
