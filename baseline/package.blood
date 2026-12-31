@@ -1,0 +1,11 @@
+Package {
+    name: "mariadb"
+    version: "0.3.0"
+    caps: [.Net, .Clock, .Random, .Fs]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

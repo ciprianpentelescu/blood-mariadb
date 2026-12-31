@@ -1,0 +1,16 @@
+Blood MariaDB 0.4.0, Windows x64
+blood 0.0.28 (#905363dd, store vintage #b6a0044a)
+ok: check
+ok: 0 lint findings
+query-v2 test scope=workspace
+mariadb.wire length and packet sequence property (depth 0, Direct) vm
+  pass cases=8
+ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
+query-v2 test scope=declarations
+mariadb.wire length and packet sequence property (depth 0, Direct) vm
+  pass cases=1024
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+query-v2 test scope=workspace guard=on
+mariadb.wire length and packet sequence property (depth 0, Direct) guarded
+  pass cases=8
+ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0

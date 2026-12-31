@@ -1,0 +1,10 @@
+Package {
+    name: "poolsize"
+    entry: "poolsize.main"
+    caps: [.Net, .Fs, .Random, .Clock, .Stdio, .Env]
+    deps: [
+        Dep { name: "mariadb", caps: [.Net, .Fs, .Random, .Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

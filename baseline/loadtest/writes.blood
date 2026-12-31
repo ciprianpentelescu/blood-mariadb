@@ -1,0 +1,44 @@
+namespace loadtest
+
+// This path is opt-in. Creation must succeed before the cleanup guard is armed.
+// A pre-existing table causes an error without executing any writes against it.
+fn insert_value(id: i64) needs { sql.Db } fails { sql.Error } {
+    let n = sql"INSERT INTO blood_perf_020(id, label) VALUES ($id, 'verified')".exec()?
+    if n != 1 { fail sql.Error.Internal }
+}
+
+fn batch_insert(first: u64, size: u64) needs { sql.Db } fails { sql.Error } {
+    if size == 1 { insert_value(first.to_i64())?; return }
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let handle = tx.id()
+        provide { sql.InTx(handle) } {
+            for j in 0u64..size { insert_value((first + j).to_i64())? }
+        }
+    })?
+}
+
+fn drop_fixture() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DROP TABLE blood_perf_020", [])?
+}
+
+fn measure_writes(link: str, round: u64, size: u64, n: u64) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    if sql.scalar<i64>("SELECT CAST(@@global.innodb_flush_log_at_trx_commit AS SIGNED)", [])? != 1 { fail sql.Error.Usage }
+    let _ = sql.exec("CREATE TABLE blood_perf_020(id BIGINT PRIMARY KEY,label VARCHAR(32)) ENGINE=InnoDB", [])?
+    defer drop_fixture()?
+    let warmup = 10u64
+    for i in 0u64..warmup { batch_insert(i * size + 1, size)? }
+    let samples = Vec.with_capacity<u64>(n)
+    let start = std.perf.now_ns()
+    for i in 0u64..n {
+        let t = std.perf.now_ns()
+        batch_insert((warmup + i) * size + 1, size)?
+        samples.push(std.perf.now_ns() - t)
+    }
+    let elapsed = std.perf.now_ns() - start
+    let expected = ((n + warmup) * size).to_i64()
+    let count = sql.scalar<i64>("SELECT COUNT(*) FROM blood_perf_020 WHERE label='verified'", [])?
+    let checksum = sql.scalar<i64>("SELECT CAST(SUM(id) AS SIGNED) FROM blood_perf_020", [])?
+    if count != expected || checksum != expected * (expected + 1) / 2 { fail sql.Error.Internal }
+    let name = if size == 1 { "insert_commit" } else { "transaction_50" }
+    report(Run { name, link: link.clone(), round }, elapsed, move samples)?
+}

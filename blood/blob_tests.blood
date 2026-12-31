@@ -1,0 +1,212 @@
+namespace mariadb
+
+test "long-data headers and inline values use correct indices, lengths and nulls" {
+    let h = long_header(0x04030201, 0x0605, LONG_CHUNK)
+    assert frame_size(h[..4], 0, MAX_FRAME)? == LONG_CHUNK + 7
+    assert h[4] == 24 && h[5] == 1 && h[8] == 4 && h[9] == 5 && h[10] == 6
+    let params = [sql.int(4), sql.bytes([0u8, 1, 2]), sql.Val.Null, sql.bytes([3u8, 4]), sql.bytes([])]
+    // 22 header, 8 int, 4 + 3 + 1 length-prefixed binary fields.
+    let (a, split) = execute_packet(7, params, 38, 3)?
+    assert split && a.len() == 34 && a[10] == 4
+    assert a[12] == LONGLONG && a[14] == BLOB && a[16] == NULL_TYPE
+    assert a[30] == 2 && a[31] == 3 && a[32] == 4 && a[33] == 0
+    let (b, all_inline) = execute_packet(7, params, 38, 0)?
+    assert !all_inline && b.len() == 38
+    assert (try plan_bind(params, 37, 1)) is .Err(.Usage)
+    let (c, both) = execute_packet(7, params, 38, 2)?
+    assert both && c.len() == 31 && c[30] == 0
+    let bad = std.f64.from_bits(0x7ff8000000000000)
+    assert (try plan_bind([sql.bytes([1u8]), sql.real(bad)], 512, 1)) is .Err(.Usage)
+    let cfg = Config { user: "probe", password: "", max_cells: 0 }
+    assert (try validate(cfg)) is .Err(.Usage)
+}
+
+test "bound lengths include every length prefix" {
+    let v = Vec.new<u8>()
+    for n in [0u64, 250, 251, 65535, 65536, 16777215, 16777216, std.u64.MAX] {
+        let start = v.len()
+        put_len(mut v, n)
+        assert v.len() - start == prefix_bytes(n)
+    }
+}
+
+fn mixed_blob_check() needs { sql.Db, Session } fails { sql.Error } {
+    let insert = sql"INSERT INTO mixed_blobs(id,a,b,tag,extra) VALUES (?, ?, ?, ?, ?)".prepare()?
+    let _ = sql.exec("CREATE TEMPORARY TABLE mixed_blobs(id INT PRIMARY KEY, a LONGBLOB, b LONGBLOB, tag VARCHAR(20), extra INT NULL) ENGINE=InnoDB", [])?
+    let left = std.bytes.Bytes.zeroed(2 * LONG_CHUNK + 7)
+    let right = std.bytes.Bytes.zeroed(262144)
+    left.put_u32_le(LONG_CHUNK - 2, 0x112200ff)
+    left.put_u32_le(2 * LONG_CHUNK, 0x1234abcd)
+    right.put_u32_le(262140, 0xff402080)
+    let params = [sql.int(1), sql.bytes(left), sql.bytes(right), sql.text("text"), sql.Val.Null]
+    assert insert.exec(params)? == 1
+    assert (try insert.exec(params)) is .Err(.UniqueViolation)
+    assert insert.exec([sql.int(2), sql.bytes([]), sql.Val.Null, sql.text("ok"), sql.int(0)])? == 1
+    let both = sql.scalar<Vec<u8>>("SELECT CAST(CONCAT(a,b) AS BINARY) FROM mixed_blobs WHERE id = 1 AND tag = 'text' AND extra IS NULL", [])?
+    assert both.len() == left.len() + right.len()
+    assert std.bytes.common_prefix_len(both[..left.len()], left) == left.len()
+    assert std.bytes.common_prefix_len(both[left.len()..], right) == right.len()
+    assert sql.scalar<i64>("SELECT COUNT(*) FROM mixed_blobs WHERE id = 2 AND LENGTH(a) = 0 AND b IS NULL AND extra = 0", [])? == 1
+    let echo = sql"SELECT CAST(? AS BINARY)".prepare()?
+    for size in [262143u64, 262144, 262145, 1048576, 8, 1048577, 0] {
+        let arg = std.bytes.Bytes.zeroed(size)
+        if size > 0 { arg.put_u32_le(size - 4, size.to_u32()) }
+        let got = echo.scalar<Vec<u8>>([sql.bytes(arg)])?
+        assert got.len() == size && std.bytes.common_prefix_len(got, arg) == size
+    }
+    Session.ping()?
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "live long data persists two BLOBs with mixed binds and no residue after a duplicate key" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } { mixed_blob_check()? }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "live long data over TLS preserves every byte across chunk boundaries" {
+    provide { std.sys.Host, ExperimentalTls } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        if std.sys.Env.var("BLOOD_MARIA_TEST_CA") is .None { return }
+        let cfg = test_config()?
+        cfg.security = .TlsPem(std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage)
+        cfg.host = "localhost"
+        provide { Open(cfg) } { mixed_blob_check()? }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "live long data supports more than 16 MiB and bounds retained memory" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.timeout_ms = 30000
+        provide { Open(cfg) } {
+            let data = std.bytes.Bytes.zeroed(MAX_FRAME + 17)
+            data.put_u32_le(MAX_FRAME - 8, 0x89ab1234)
+            data.put_u32_le(MAX_FRAME + 13, 0x123456ff)
+            let echo = sql.scalar<Vec<u8>>("SELECT CAST(? AS BINARY)", [sql.bytes(data)])?
+            assert echo.len() == data.len() && std.bytes.common_prefix_len(data, echo) == data.len()
+            assert Session.buffer_capacity() <= cfg.retain_bytes
+            Session.ping()?
+        }
+    }
+}
+
+@tag("live")
+test "live preflight rejects combined binary parameters before sending any bytes" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.max_bytes = 1024
+        cfg.long_data_threshold = 1
+        cfg.retain_bytes = 0
+        provide { Open(cfg) } {
+            let stmt = sql"SELECT OCTET_LENGTH(?) + OCTET_LENGTH(?)".prepare()?
+            let blob = std.bytes.Bytes.zeroed(512)
+            let small = [sql.bytes([1u8]), sql.bytes([2u8])]
+            assert stmt.scalar<i64>(small)? == 2
+            assert (try stmt.scalar<i64>([sql.bytes(blob), sql.bytes(blob)])) is .Err(.Usage)
+            assert (try stmt.scalar<i64>([sql.bytes(blob), sql.real(std.f64.from_bits(0x7ff0000000000000))])) is .Err(.Usage)
+            assert stmt.scalar<i64>(small)? == 2
+            assert Session.buffer_capacity() == 0
+            Session.ping()?
+            assert Session.buffer_capacity() == 0
+        }
+    }
+}
+
+@tag("live")
+test "live cell budget counts NULLs and discards a partial result" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.max_cells = 4
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        provide { Checkout(pool) } {
+            let _ = sql.Db.run(.Auto, .Query, "SELECT NULL, NULL FROM seq_1_to_2", [], 1)?
+            let result = try sql.Db.run(.Auto, .Query, "SELECT NULL, NULL FROM seq_1_to_3", [], 2)
+            assert result is .Err(.Decode)
+            assert (try Session.ping()) is .Err(.Connection)
+        }
+        assert pool.stats().discarded == 1 && pool.stats().open == 0
+        provide { Checkout(pool) } { assert sql.scalar<i64>("SELECT 1", [])? == 1 }
+    }
+}
+
+@tag("live")
+test "live pool sheds large buffers while preserving the socket" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        let id = provide { Checkout(pool) } {
+            let b = std.bytes.Bytes.zeroed(1048576)
+            let echo = sql.scalar<Vec<u8>>("SELECT CAST(? AS BINARY)", [sql.bytes(b)])?
+            assert echo.len() == b.len()
+            assert Session.buffer_capacity() >= b.len() && Session.buffer_capacity() <= cfg.retain_bytes
+            Session.server_id()
+        }
+        provide { Checkout(pool) } {
+            assert Session.server_id() == id && Session.buffer_capacity() <= 65536
+        }
+        assert pool.stats().discarded == 0
+    }
+}
+
+@tag("live")
+test "live ownership moving binary scalar supports transactions and checks result shape" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let stmt = sql"SELECT CAST(? AS BINARY)".prepare()?
+            let bytes = std.bytes.Bytes.zeroed(1048576)
+            bytes.put_u32_le(1048572, 0x0102ff00)
+            let args = [owned_blob(move bytes)]
+            let id = sql.Db.begin(.Deferred)?
+            provide { sql.InTx(id) } {
+                let v = scalar_blob(stmt, args)?
+                assert v.len() == 1048576 && v[1048573] == 255 && v[1048575] == 1
+            }
+            sql.Db.rollback(id)?
+            let empty = std.bytes.Bytes.new()
+            assert scalar_blob(stmt, [owned_blob(move empty)])?.len() == 0
+            assert (try scalar_blob(stmt, [sql.Val.Null])) is .Err(.Decode)
+            let many = sql"SELECT CAST('a' AS BINARY) FROM seq_1_to_2".prepare()?
+            let wide = sql"SELECT CAST('a' AS BINARY), 1".prepare()?
+            let none = sql"SELECT CAST('a' AS BINARY) WHERE 0".prepare()?
+            let text = sql"SELECT 'a'".prepare()?
+            assert (try scalar_blob(many, [])) is .Err(.Decode)
+            assert (try scalar_blob(wide, [])) is .Err(.Decode)
+            assert (try scalar_blob(none, [])) is .Err(.NotFound)
+            assert (try scalar_blob(text, [])) is .Err(.Decode)
+            Session.ping()?
+        }
+    }
+}
+
+@tag("live")
+test "live response exceeding byte budget closes only the affected session" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.max_bytes = 1024
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        provide { Checkout(pool) } {
+            assert (try sql.scalar<str>("SELECT REPEAT('x', 8192)", [])) is .Err(.Decode)
+            assert Session.is_broken() && !Session.commit_uncertain()
+        }
+        assert pool.stats().discarded == 1 && pool.stats().open == 0
+        provide { Checkout(pool) } { assert sql.scalar<i64>("SELECT 42", [])? == 42 }
+    }
+}

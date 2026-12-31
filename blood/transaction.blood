@@ -1,0 +1,96 @@
+namespace mariadb
+
+// This is an allowlist for the *first* keyword of a single, prepared
+// statement. It is not a general SQL parser or a substitute for parameters.
+// Reject unfamiliar prefixes before even sending COM_STMT_PREPARE. A server
+// error after implicit COMMIT does not restore the transaction.
+fn skip_space(s: str, from: u64) -> u64 {
+    let pos = from
+    while pos < s.len() && std.text.is_ascii_space(s.byte(pos)) { pos = pos + 1 }
+    pos
+}
+
+// Permit plain leading block comments for trace IDs. Reject executable or
+// nested comments, line comments and unterminated comments conservatively.
+fn skip_notes(s: str, from: u64) -> u64 {
+    let i = from
+    while i + 1 < s.len() && s.byte(i) == 47 && s.byte(i + 1) == 42 {
+        i = i + 2
+        if i >= s.len() || s.byte(i) == 33 { return s.len() }
+        if i + 1 < s.len() && (s.byte(i) == 77 || s.byte(i) == 109) && s.byte(i + 1) == 33 { return s.len() }
+        while i + 1 < s.len() && !(s.byte(i) == 42 && s.byte(i + 1) == 47) {
+            if s.byte(i) == 47 && s.byte(i + 1) == 42 { return s.len() }
+            i = i + 1
+        }
+        if i + 1 >= s.len() { return s.len() }
+        i = skip_space(s, i + 2)
+    }
+    i
+}
+
+fn keyword(s: str, from: u64) -> str {
+    let to = from
+    while to < s.len() && std.text.is_ascii_alpha(s.byte(to)) {
+        to = to + 1
+        if to - from > 9 { return "" }
+    }
+    if to < s.len() {
+        let c = s.byte(to)
+        if c >= 128 || c == 95 || c == 36 || (c >= 48 && c <= 57) { return "" }
+    }
+    // Both endpoints of the slice are ASCII boundaries. Never allocate a
+    // copy of the complete query just to identify its first word.
+    s[from..to]
+}
+
+fn dml(verb: str) -> bool {
+    std.text.eq_ignore_ascii_case(verb, "SELECT") ||
+        std.text.eq_ignore_ascii_case(verb, "INSERT") ||
+        std.text.eq_ignore_ascii_case(verb, "UPDATE") ||
+        std.text.eq_ignore_ascii_case(verb, "DELETE") ||
+        std.text.eq_ignore_ascii_case(verb, "REPLACE")
+}
+
+// Return whether a statement may be cached and whether it is allowed in
+// a managed transaction. A leading comment always bypasses the cache.
+fn statement_policy(text: str, in_tx: bool) -> (bool, bool) {
+    let start = skip_space(text, 0)
+    let pos = if in_tx { skip_notes(text, start) } else { start }
+    let verb = keyword(text, pos)
+    if dml(verb) { return (pos == start, true) }
+    if !in_tx { return (false, true) }
+    if std.text.eq_ignore_ascii_case(verb, "WITH") ||
+        std.text.eq_ignore_ascii_case(verb, "SAVEPOINT") ||
+        std.text.eq_ignore_ascii_case(verb, "SHOW") ||
+        std.text.eq_ignore_ascii_case(verb, "DESCRIBE") ||
+        std.text.eq_ignore_ascii_case(verb, "EXPLAIN") {
+        return (false, true)
+    }
+    let after = pos + verb.len()
+    let next = skip_space(text, after)
+    if next == after { return (false, false) }
+    let second = keyword(text, next)
+    let savepoint = (std.text.eq_ignore_ascii_case(verb, "ROLLBACK") && std.text.eq_ignore_ascii_case(second, "TO")) ||
+        (std.text.eq_ignore_ascii_case(verb, "RELEASE") && std.text.eq_ignore_ascii_case(second, "SAVEPOINT"))
+    (false, savepoint)
+}
+
+test "managed transactions permit DML and savepoints but refuse implicit or manual commits" {
+    for s in ["SELECT 42", "  rePLACE INTO t VALUES (1)", "/* req */ INSERT INTO t VALUES (?)",
+        "/*text*/ /*trace*/update t SET n = ?", "DELETE FROM t", "WITH c AS (SELECT 1) SELECT * FROM c",
+        "SAVEPOINT sp_1", "ROLLBACK TO SAVEPOINT sp_1", "rollback to x", "release savepoint x", "SHOW WARNINGS", "EXPLAIN SELECT 1"] {
+        let (_, allowed) = statement_policy(s, true)
+        assert allowed
+    }
+    for s in ["", " ", "DROP TABLE t", "SET autocommit=1", "SET STATEMENT sql_mode='' FOR UPDATE t SET n=0",
+        " /* note */cOmMiT", "START TRANSACTION", "BEGIN", "ROLLBACK", "ROLLBACK WORK", "ROLLBACK TOAST",
+        "RELEASE ALL", "/* unterminated", "/*! COMMIT */ SELECT 1", "/*M! COMMIT */ SELECT 1", "/*m! COMMIT */ SELECT 1",
+        "/* a /* b */ SELECT 1", "CALL f()", "CREATE TEMPORARY TABLE t(n INT)", "USE foo", "LOCK TABLES t WRITE",
+        "TRUNCATE t", "SELECTED", "SELECT_1", "SELECTé", " -- note\nSELECT 1", "# foo\nDELETE FROM t"] {
+        let (cached, allowed) = statement_policy(s, true)
+        assert !allowed && !cached
+    }
+    assert statement_policy("CREATE TABLE t(n INT)", false) == (false, true)
+    assert statement_policy("/*x*/ SELECT 1", true) == (false, true)
+    assert statement_policy("SELECT ?", false) == (true, true)
+}

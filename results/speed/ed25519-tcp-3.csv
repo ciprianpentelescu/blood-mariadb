@@ -1,0 +1,2 @@
+case,transport,round,workers,completed,elapsed_ns,sum_ns,p50_ns,p95_ns,p99_ns,max_ns,bytes_per_op,wall_ns,idle,discarded
+connect_close,tcp,1,1,100,82734400,82730300,771000,1150200,1237600,1267000,0,0,0,0

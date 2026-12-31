@@ -1,0 +1,146 @@
+namespace mariadb
+
+// SSLRequest has already been sent. Handshake failures close the descriptor,
+// never falling back to an unencrypted login.
+fn upgrade(mut sock: Socket, c: Config, until: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} fails { sql.Error } {
+    let name = tls.ServerName.parse(c.host) catch { _ => fail sql.Error.Usage }
+    let roots = match c.security {
+        .Loopback => fail sql.Error.Usage,
+        .SystemTls => tls.TrustStore.system() catch { _ => fail sql.Error.Connection },
+        .TlsPem(pem) => tls.TrustStore.from_pem(pem) catch { _ => fail sql.Error.Usage },
+    }
+    if roots.len() == 0 { fail .Usage }
+    let options = tls.ClientConfig { server_name: name, roots }
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let raw = std.sys.Random.bytes(32) catch { _ => fail sql.Error.Connection }
+    let random = std.bytes.Bytes.from_vec(move raw)
+    defer random.zeroize()
+    if random.len() != 32 { fail .Connection }
+    let _ = std.slice.copy_bytes(mut seed, random.view_of())
+    let fd = match move std.mem.replace(mut sock.channel, .Closed) {
+        .Plain(fd) => move fd,
+        .Secure(stream) => { stream.close(); fail sql.Error.Usage },
+        .Closed => fail sql.Error.Connection,
+    }
+    let initial = tls.io.Handshake.client_manual(move options, move fd, seed, std.sys.Clock.wall()) catch {
+        _ => fail sql.Error.Connection
+    }
+    loop (hs: tls.io.Handshake = initial) {
+        if std.sys.Clock.now() >= until {
+            hs.close()
+            fail .Timeout
+        }
+        let step = hs.advance() catch { _ => fail sql.Error.Connection }
+        match step {
+            .Open { stream } => {
+                let old = std.mem.replace(mut sock.channel, .Secure(stream))
+                close_channel(move old)
+                break
+            },
+            .Waiting { hs: next } => {
+                let want = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                wait_io(mut sock.readiness, next.borrow_fd(), want, until) catch {
+                    e => { next.close(); fail e }
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+fn close_channel(move channel: Channel) needs { std.sys.Net, tls.Tls } {
+    match move channel {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Secure(stream) => { let _ = stream.shutdown_write().close() },
+        .Closed => (),
+    }
+}
+
+fn secure_read(mut stream: tls.io.Stream, mut ready: Readiness, mut dst: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    while true {
+        let _ = remaining(until)?
+        let cur = move stream
+        let (next, flow) = cur.read(mut dst)
+        stream = next
+        match flow {
+            .Moved { n } => { if n == 0 { fail .Connection }; return },
+            .Blocked => {
+                let interest = std.sys.Interest.of(.Readable)
+                if stream.wants_write() { interest = interest.with(.Writable) }
+                wait_io(mut ready, stream.borrow_fd(), interest, until)?
+            },
+            _ => fail sql.Error.Connection,
+        }
+    }
+}
+
+fn secure_write(mut stream: tls.io.Stream, mut ready: Readiness, head: [u8], data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let at = 0u64
+    while at < head.len() + data.len() {
+        let _ = remaining(until)?
+        let h = std.num.min<u64>(at, head.len())
+        let end = std.num.min<u64>(data.len(), at - h + 16384 - (head.len() - h))
+        let cur = move stream
+        let (next, flow) = cur.write_pair(head[h..], data[(at - h)..end])
+        stream = next
+        match flow {
+            .Moved { n } => { if n == 0 { fail .Connection }; at = at + n },
+            .Blocked => wait_io(mut ready, stream.borrow_fd(), std.sys.Interest.of(.Writable), until)?,
+            _ => fail sql.Error.Connection,
+        }
+    }
+    while stream.wants_write() {
+        match stream.flush() {
+            .Done => return,
+            .Pending => wait_io(mut ready, stream.borrow_fd(), std.sys.Interest.of(.Writable), until)?,
+            .Failed { .. } => fail sql.Error.Connection,
+        }
+    }
+}
+
+fn read_more(mut ch: Channel, mut ready: Readiness, mut dst: std.bytes.Bytes, mut scratch: std.bytes.Bytes, limit: u64, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let channel = move ch
+    match channel {
+        .Plain(fd) => {
+            let result = try read_plain(fd, mut ready, mut dst, limit, until)
+            ch = .Plain(move fd)
+            result?
+        },
+        .Secure(s) => {
+            // TLS temporarily exposes a Vec for each record. Keep growth of
+            // that vector independent of a large, partially filled SQL row.
+            if dst.len() >= 65536 {
+                scratch.clear()
+                let result = try secure_read(mut s, mut ready, mut scratch, until)
+                ch = .Secure(move s)
+                result?
+                dst.push_bytes(scratch.view_of())
+            } else {
+                let result = try secure_read(mut s, mut ready, mut dst, until)
+                ch = .Secure(move s)
+                result?
+            }
+        },
+        .Closed => { ch = .Closed; fail .Connection },
+    }
+}
+
+fn write_frame(mut ch: Channel, mut ready: Readiness, header: [u8], data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let channel = move ch
+    match channel {
+        .Plain(fd) => {
+            let result = try write_plain(fd, mut ready, header, data, until)
+            ch = .Plain(move fd)
+            result?
+        },
+        .Secure(s) => {
+            let result = try secure_write(mut s, mut ready, header, data, until)
+            ch = .Secure(move s)
+            result?
+        },
+        .Closed => { ch = .Closed; fail .Connection },
+    }
+}

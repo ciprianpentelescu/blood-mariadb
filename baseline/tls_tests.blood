@@ -1,0 +1,28 @@
+namespace mariadb
+
+@tag("live")
+@timeout(ms: 30000)
+test "live TLS validates CA and server name and transfers large records" {
+    provide { std.sys.Host, ExperimentalTls } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        if std.sys.Env.var("BLOOD_MARIA_TEST_CA") is .None { return }
+        let ca = std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage
+        let cfg = test_config()?
+        cfg.host = "localhost"
+        cfg.security = .TlsPem(ca)
+        provide { Open(cfg) } {
+            let version = sql.scalar<str>("SELECT VARIABLE_VALUE FROM information_schema.SESSION_STATUS WHERE VARIABLE_NAME = 'SSL_VERSION'", [])?
+            assert version == "TLSv1.3"
+            let blob = std.bytes.Bytes.zeroed(100000)
+            let data = sql.scalar<Vec<u8>>("SELECT CAST(? AS BINARY)", [sql.bytes(blob)])?
+            assert data.len() == 100000
+            Session.ping()?
+        }
+        // This fixture certificate has only a DNS SAN for localhost.
+        cfg.host = "127.0.0.1"
+        let mismatch = try {
+            provide { Open(cfg) } { Session.ping()? }
+        }
+        assert mismatch is .Err(.Connection)
+    }
+}

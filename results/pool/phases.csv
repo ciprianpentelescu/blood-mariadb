@@ -1,0 +1,13 @@
+timestamp,process,phase
+1798671977666,pool-tcp-1,held
+1798671980174,pool-tcp-1,idle
+1798671982839,pool-tls-1,held
+1798671985315,pool-tls-1,idle
+1798671987991,pool-tcp-8,held
+1798671990572,pool-tcp-8,idle
+1798671993264,pool-tls-8,held
+1798671995779,pool-tls-8,idle
+1798671998493,pool-tcp-16,held
+1798672000915,pool-tcp-16,idle
+1798672003693,pool-tls-16,held
+1798672006210,pool-tls-16,idle

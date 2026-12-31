@@ -1,0 +1,104 @@
+namespace mariadb
+
+fn test_config() -> Config needs { std.sys.Env } fails { sql.Error } {
+    let port = std.num.parse_u64(std.sys.Env.var("MARIADB_PORT") ?? "3306") catch { _ => fail sql.Error.Usage }
+    if port == 0 || port > 65535 { fail .Usage }
+    Config {
+        port: port.to_u16(),
+        user: std.sys.Env.var("MARIADB_USER") ?? fail sql.Error.Usage,
+        password: std.sys.Env.var("MARIADB_PASSWORD") ?? fail sql.Error.Usage,
+        database: std.sys.Env.var("MARIADB_DATABASE") ?? fail sql.Error.Usage,
+    }
+}
+
+@tag("live")
+test "live native authentication and ping" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Local, Open(cfg) } {
+            Session.ping()?
+            assert Session.server_version().len() > 0
+            assert Session.server_id() > 0
+            let id = sql.scalar<i64>("SELECT CONNECTION_ID()", [])?
+            assert id == Session.server_id().to_i64()
+            assert sql.scalar<i64>("SELECT CONNECTION_ID()", [])? == id
+        }
+    }
+}
+
+@derive(sql.Row)
+struct Sample {
+    id: i64,
+    label: str,
+    amount: f64,
+    enabled: bool,
+    note: Option<str>,
+    payload: Vec<u8>,
+}
+
+@tag("live")
+test "live prepared CRUD binary data and duplicate key recovery" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Local, Open(cfg) } {
+            let _ = sql.exec("CREATE TEMPORARY TABLE blood_probe (id BIGINT PRIMARY KEY, label VARCHAR(100), amount DOUBLE, enabled BOOLEAN, note VARCHAR(40), payload BLOB) ENGINE=InnoDB", [])?
+            let insert = "INSERT INTO blood_probe VALUES (?, ?, ?, ?, ?, ?)"
+            let label = "O'Brien ? ; --"
+            let values = [sql.int(9007199254740993), sql.text(label), sql.real(3.125), sql.bool(true), sql.Val.Null, sql.bytes([0u8, 255u8, 12u8])]
+            assert sql.exec(insert, values)? == 1
+            assert (try sql.exec(insert, values)) is .Err(.UniqueViolation)
+            let err = Session.last_error() ?? fail sql.Error.Internal
+            assert err.code == 1062 && err.state == "23000"
+            let row = sql.query_one<Sample>("SELECT * FROM blood_probe WHERE label = ?", [sql.text(label)])?
+            assert row.id == 9007199254740993
+            assert row.label == label && row.enabled
+            assert row.amount == 3.125 && row.note is .None
+            assert row.payload.len() == 3 && row.payload[1] == 255
+            assert sql.exec("UPDATE blood_probe SET note = ? WHERE id = ?", [sql.text("ok"), sql.int(row.id)])? == 1
+            assert sql.exec("DELETE FROM blood_probe WHERE note = ?", [sql.text("ok")])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM blood_probe", [])? == 0
+        }
+    }
+}
+
+@tag("live")
+test "live commit and automatic rollback" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Local, Open(cfg) } {
+            let _ = sql.exec("CREATE TEMPORARY TABLE tx_probe(id INT PRIMARY KEY AUTO_INCREMENT, n INT) ENGINE=InnoDB", [])?
+            sql.tx(|mut tx: sql.Tx| -> () {
+                let tid = tx.id()
+                provide { sql.InTx(tid) } {
+                    let _ = sql.exec("INSERT INTO tx_probe(n) VALUES (?)", [sql.int(55)])?
+                    assert Session.last_insert_id() == 1
+                }
+            })?
+            let rollback = try sql.tx(|mut tx: sql.Tx| -> () {
+                let tid = tx.id()
+                provide { sql.InTx(tid) } {
+                    let _ = sql.exec("UPDATE tx_probe SET n = 0", [])?
+                    fail sql.Error.Constraint
+                }
+            })
+            assert rollback is .Err(.Constraint)
+            assert sql.scalar<i64>("SELECT n FROM tx_probe", [])? == 55
+        }
+    }
+}
+
+@tag("live")
+test "live IPv6 loopback" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        if std.sys.Env.var("BLOOD_MARIA_IPV6") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.host = "::1"
+        provide { Open(cfg) } {
+            assert sql.scalar<i64>("SELECT 42", [])? == 42
+        }
+    }
+}

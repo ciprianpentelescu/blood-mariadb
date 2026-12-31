@@ -1,0 +1,111 @@
+namespace mariadb
+
+fn fixture() -> Vec<u8> {
+    let v = Vec.new<u8>()
+    v.push(10)
+    put_z(mut v, "11.4.5-MariaDB")
+    v.push_u32_le(1234)
+    put_z(mut v, "abcdefgh")
+    v.push_u16_le(0xffff)
+    v.push(45)
+    v.push_u16_le(2)
+    v.push_u16_le(0x000f)
+    v.push(21)
+    for _i in 0u64..10u64 { v.push(0) }
+    put_z(mut v, "ijklmnopqrst")
+    put_z(mut v, NATIVE)
+    v
+}
+
+test "greeting accepts a full handshake and rejects every truncated prefix" {
+    let v = fixture()
+    for i in 0u64..v.len() { assert (try greeting(v[..i])).is_err() }
+    let g = greeting(v)?
+    assert g.id == 1234
+    assert std.bytes.to_str(g.seed)? == "abcdefghijklmnopqrst"
+    let c = Config { user: "probe", password: "", database: "db" }
+    let header = handshake_header(c, g, true)?
+    assert header.len() == 32 && header[8] == 45 && (header[1] & 8) != 0
+    let response = login(c, g, false)?
+    assert (response[1] & 8) == 0 && response[38] == 0
+    assert std.bytes.to_str(response[39..41])? == "db"
+}
+
+test "unknown plugins and missing SSL capability fail closed" {
+    let bytes = fixture()
+    let hello = greeting(bytes)?
+    hello.flags = hello.flags & 0xfffff7ff
+    let c = Config { user: "client", password: "example" }
+    assert (try handshake_header(c, hello, true)) is .Err(.Connection)
+    bytes[bytes.len() - 3] = 97
+    assert (try greeting(bytes)) is .Err(.Connection)
+    let change = Vec.new<u8>()
+    change.push(254)
+    put_z(mut change, "mysql_clear_password")
+    assert (try challenge(c.auth, change)) is .Err(.Connection)
+    assert (try native_response(c.password, [])) is .Err(.Decode)
+}
+
+test "configuration refuses nonlocal plaintext, embedded NULs and invalid bounds" {
+    let c = Config { user: "client", password: "example" }
+    validate(c)?
+    c.host = "db.example.invalid"
+    assert (try validate(c)) is .Err(.Usage)
+    c.security = .SystemTls
+    validate(c)?
+    c.user = std.bytes.to_str([65u8, 0u8, 66u8])?
+    assert (try validate(c)) is .Err(.Usage)
+    c.user = "client"
+    c.connect_ms = 0
+    assert (try validate(c)) is .Err(.Usage)
+    c.connect_ms = 1
+    c.max_bytes = std.u64.MAX
+    assert (try validate(c)) is .Err(.Usage)
+}
+
+test "packets reject bad sequence, short headers and excessive lengths" {
+    let h = frame_header(MAX_FRAME, 255)
+    assert frame_size(h, 255, MAX_FRAME)? == MAX_FRAME
+    assert (try frame_size(h, 0, MAX_FRAME)) is .Err(.Decode)
+    assert (try frame_size(h, 255, MAX_FRAME - 1)) is .Err(.Decode)
+    assert (try frame_size(h[..3], 255, MAX_FRAME)) is .Err(.Decode)
+    assert frame_size(frame_header(0, 0), 0, 0)? == 0
+    assert (try eof_status([254u8, 0, 0, 8, 0])) is .Err(.Decode)
+    assert (try ok_packet([0u8, 1, 0, 8, 0, 0, 0])) is .Err(.Decode)
+}
+
+test "server errors retain only code and SQLSTATE" {
+    let p = Vec.new<u8>()
+    p.push(255)
+    p.push_u16_le(1062)
+    p.push_bytes("#23000sensitive text")
+    let e = server_error(p)?
+    assert e == ServerError { code: 1062, state: "23000" }
+    assert classify(e.code) == .UniqueViolation
+    assert classify(1452) == .ForeignKeyViolation
+    assert classify(1045) == .Connection
+    assert (try server_error(p[..6])) is .Err(.Decode)
+}
+
+test "binary rows reject short invalid text and trailing bytes" {
+    let f = Field { kind: VAR_STRING, unsigned: false, charset: 45, decimals: 0 }
+    let values = [0u8, 0, 1, 65]
+    let row = binary_row(values, [f])?
+    assert row.vals[0] == sql.text("A")
+    for n in 0u64..values.len() { assert (try binary_row(values[..n], [f])).is_err() }
+    assert (try binary_row([0u8, 0, 1, 255], [f])) is .Err(.Decode)
+    assert (try binary_row([0u8, 0, 1, 65, 66], [f])) is .Err(.Decode)
+    assert binary_row([0u8, 4], [f])?.vals[0] == sql.Val.Null
+}
+
+test "wire length and packet sequence property" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(16777216)
+    let seq = seed.to_u8()
+    let h = frame_header(n, seq)
+    assert frame_size(h, seq, MAX_FRAME)? == n
+    let v = Vec.new<u8>()
+    put_len(mut v, n)
+    let r = std.bytes.Reader.new(v)
+    assert take_len(mut r)? == n
+    assert r.remaining() == 0
+}

@@ -1,0 +1,209 @@
+namespace mariadb
+
+// This layer is scoped to one call on a dedicated test connection. It can
+// discard a real reply before the driver sees it, or report a lost write
+// after forwarding the first BLOB chunk. All other I/O uses the live OS.
+priv layer InterruptedIo(blob: bool): std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.socket(family, kind)? } }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.listen(addr, options)? } }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.accept(listener)? } }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.accept_nonblocking(listener)? } }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.connect(addr, timeout)? } }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.connect_start(addr)? } }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.connect_finish(fd)? } }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.set_nonblocking(fd, on)? } }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.local_port(fd)? } }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.send(fd, bytes)? } }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.send_from(fd, tx, from)? } }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = provide { std.sys.Net.Live } { std.sys.Net.send_vectored2(fd, a, b)? }
+        if blob && a.len() == 11 && a[4] == 24 { return 0 }
+        n
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeSocketFd> { std.Option.None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        provide { std.sys.Net.Live } {
+            if blob { return std.sys.Net.recv_upto(fd, mut into, spare)? }
+            let hidden = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(fd, mut hidden, spare)?
+            0u64
+        }
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.readable(fd)? } }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.shutdown_write(fd)? } }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.bind(fd, addr)? } }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.send_to(fd, addr, bytes)? } }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.recv_from(fd, mut into, max)? } }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { provide { std.sys.Net.Live } { std.sys.Net.close(move fd)? } }
+}
+
+fn fault_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_MARIA_LIVE") == .Some("1") &&
+        std.sys.Env.var("BLOOD_MARIA_FAULT_TESTS") == .Some("1") &&
+        std.sys.Env.var("MARIADB_DATABASE") == .Some("blood_test")
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live fault drops COMMIT response after the server changes a row exactly once" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let uid = Session.server_id()
+            let name = "blood_lost_ok_$uid"
+            let _ = sql.exec("CREATE TABLE $name (n INT) ENGINE=InnoDB", [])?
+            errdefer { let _ = (try sql.exec("DROP TABLE $name", [])).ok() }
+            let _ = sql.exec("INSERT INTO $name VALUES (0)", [])?
+            let c = connect(cfg)?
+            defer Conn.close(move c)
+            let id = c.begin(.Deferred)?
+            assert (try c.commit(id + 1)) is .Err(.Transaction)
+            assert !c.commit_uncertain() && !c.is_broken()
+            let _ = c.run(.In(id), .Exec, "UPDATE $name SET n=n+1", [], 0)?
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 0
+            let result = provide { InterruptedIo(false) } { try c.commit(id) }
+            assert result is .Err(.Connection)
+            assert c.is_broken() && c.commit_uncertain()
+            assert (try c.rollback(id)) is .Err(.Connection)
+            assert (try c.commit(id)) is .Err(.Connection)
+            assert c.commit_uncertain()
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 1
+            let _ = sql.exec("DROP TABLE $name", [])?
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live fault interrupts long data before execute and retires the connection" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let c = connect(cfg)?
+        defer Conn.close(move c)
+        let id = c.begin(.Deferred)?
+        let arg = std.bytes.Bytes.zeroed(LONG_CHUNK + 512)
+        let result = provide { InterruptedIo(true) } {
+            try c.run(.In(id), .Query, "SELECT LENGTH(?)", [sql.bytes(arg)], 1)
+        }
+        assert result is .Err(.Connection)
+        assert c.is_broken() && !c.commit_uncertain()
+        assert (try c.commit(id)) is .Err(.Connection)
+        assert !c.commit_uncertain()
+    }
+}
+
+
+fn stop_own_session(cfg: Config, id: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { Open(cfg) } {
+        if id == 0 || id == Session.server_id() { fail sql.Error.Usage }
+        let _ = sql.exec("KILL CONNECTION $id", [])?
+    }
+}
+
+fn interrupted_transactions(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { Open(cfg) } {
+        let uid = Session.server_id()
+        let name = "blood_interrupted_$uid"
+        let _ = sql.exec("CREATE TABLE $name (n INT) ENGINE=InnoDB", [])?
+        errdefer { let _ = (try sql.exec("DROP TABLE $name", [])).ok() }
+        let _ = sql.exec("INSERT INTO $name VALUES (0)", [])?
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        let previous = 0u32
+        for at_commit in [false, true] {
+            previous = provide { Checkout(pool) } {
+                let current = Session.server_id()
+                assert current != previous
+                let id = sql.Db.begin(.Deferred)?
+                let _ = sql.Db.run(.In(id), .Exec, "UPDATE $name SET n=n+1", [], 10)?
+                stop_own_session(cfg, current)?
+                if at_commit {
+                    assert (try sql.Db.commit(id)) is .Err(.Connection)
+                } else {
+                    assert (try sql.Db.run(.In(id), .Query, "SELECT 1", [], 20)) is .Err(.Connection)
+                }
+                assert Session.is_broken()
+                assert Session.commit_uncertain() == at_commit
+                assert (try Session.ping()) is .Err(.Connection)
+                assert (try sql.Db.rollback(id)) is .Err(.Connection)
+                assert Session.commit_uncertain() == at_commit
+                current
+            }
+            assert pool.stats().open == 0 && pool.stats().idle == 0
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 0
+        }
+        assert pool.stats().discarded == 2
+        provide { Checkout(pool) } {
+            assert Session.server_id() != previous
+            let id = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(id), .Exec, "UPDATE $name SET n=n+1", [], 10)?
+            sql.Db.commit(id)?
+            assert !Session.commit_uncertain() && !Session.is_broken()
+        }
+        assert pool.stats().idle == 1 && pool.stats().discarded == 2
+        assert sql.scalar<i64>("SELECT n FROM $name", [])? == 1
+        let _ = sql.exec("DROP TABLE $name", [])?
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live fault transaction session loss before and at COMMIT discards pool sockets" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        interrupted_transactions(test_config()?)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live fault TLS transactions are never retried after losing the session" {
+    provide { std.sys.Host, ExperimentalTls } {
+        if !fault_enabled() || std.sys.Env.var("BLOOD_MARIA_TEST_CA") is .None { return }
+        let cfg = test_config()?
+        cfg.host = "localhost"
+        cfg.security = .TlsPem(std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage)
+        interrupted_transactions(cfg)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live fault timeout following a write rolls back on close without replay" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let uid = Session.server_id()
+            let name = "blood_timed_out_$uid"
+            let _ = sql.exec("CREATE TABLE $name (n INT) ENGINE=InnoDB", [])?
+            errdefer { let _ = (try sql.exec("DROP TABLE $name", [])).ok() }
+            let _ = sql.exec("INSERT INTO $name VALUES (0)", [])?
+            let short = cfg.clone()
+            short.timeout_ms = 150
+            let pool = Pool.open(short, 1)?
+            defer Pool.close(move pool)
+            provide { Checkout(pool) } {
+                let result = try sql.tx(|mut tx: sql.Tx| -> () {
+                    let id = tx.id()
+                    provide { sql.InTx(id) } {
+                        assert sql.exec("UPDATE $name SET n=n+1", [])? == 1
+                        let _ = sql.scalar<i64>("SELECT SLEEP(0.6)", [])?
+                    }
+                })
+                assert result is .Err(.Timeout)
+                assert Session.is_broken() && !Session.commit_uncertain()
+            }
+            assert pool.stats().open == 0 && pool.stats().discarded == 1
+            // This waits for the server to release the lost session's row lock.
+            assert sql.exec("UPDATE $name SET n=n+1 WHERE n=0", [])? == 1
+            provide { Checkout(pool) } {
+                assert sql.scalar<i64>("SELECT n FROM $name", [])? == 1
+            }
+            let _ = sql.exec("DROP TABLE $name", [])?
+        }
+    }
+}

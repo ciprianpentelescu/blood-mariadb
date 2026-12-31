@@ -1,0 +1,63 @@
+namespace loadtest
+
+// Keep results local to each worker. No shared lock in the timed query loop.
+fn reads(worker: u64, n: u64) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    let samples = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let expected = (worker * 1000000 + i).to_i64()
+        let t = std.perf.now_ns()
+        let got = sql"SELECT CAST($expected AS SIGNED)".scalar<i64>()?
+        if got != expected { fail sql.Error.Internal }
+        samples.push(std.perf.now_ns() - t)
+    }
+    samples
+}
+
+fn worker(pool: mariadb.Pool, id: u64, n: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { mariadb.Checkout(pool) } {
+        reads(id, n)?
+    }
+}
+
+fn four(pool: mariadb.Pool, first: u64, n: u64) -> Vec<u64> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks
+} fails { sql.Error } {
+    let (a,b,c,d) = all {
+        worker(pool, first, n)?, worker(pool, first + 1, n)?,
+        worker(pool, first + 2, n)?, worker(pool, first + 3, n)?
+    }
+    a.append_copy(b)
+    a.append_copy(c)
+    a.append_copy(d)
+    a
+}
+
+fn concurrent(pool: mariadb.Pool, width: u64, n: u64) -> Vec<u64> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks
+} fails { sql.Error } {
+    if width == 1 { return worker(pool, 1, n)? }
+    if width == 2 {
+        let (a,b) = all { worker(pool, 1, n)?, worker(pool, 2, n)? }
+        a.append_copy(b)
+        return a
+    }
+    if width == 4 { return four(pool, 1, n)? }
+    if width == 8 {
+        let (a,b) = all { four(pool, 1, n)?, four(pool, 5, n)? }
+        a.append_copy(b)
+        return a
+    }
+    fail .Usage
+}
+
+fn measure_parallel(cfg: mariadb.Config, round: u64, width: u64, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let pool = mariadb.Pool.open(cfg, width)?
+    defer mariadb.Pool.close(move pool)
+    let _ = concurrent(pool, width, 100)?
+    let start = std.perf.now_ns()
+    let samples = concurrent(pool, width, n)?
+    let elapsed = std.perf.now_ns() - start
+    let stats = pool.stats()
+    if stats.discarded != 0 || stats.open != stats.idle || samples.len() != n * width { fail sql.Error.Internal }
+    report(Run { name: "parallel", link: transport(cfg), round, workers: width, idle: stats.idle }, elapsed, move samples)?
+}

@@ -1,0 +1,8 @@
+[package]
+name = "maria-rust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mysql = { version = "=28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring", "buffer-pool"] }

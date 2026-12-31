@@ -1,0 +1,37 @@
+namespace mariadb
+
+// One COM_STMT_SEND_LONG_DATA is a complete, no-reply command with
+// sequence 0. Keep each below the continuation boundary (0xffffff).
+const LONG_CHUNK: u64 = 1048576
+
+fn long_header(id: u32, index: u16, size: u64) -> [u8; 11] {
+    let h = frame_header(7 + size, 0)
+    [
+        h[0], h[1], h[2], 0, 24,
+        id.to_u8(), (id >> 8).to_u8(), (id >> 16).to_u8(), (id >> 24).to_u8(),
+        index.to_u8(), (index >> 8).to_u8(),
+    ]
+}
+
+fn Wire.long_values(mut w: Wire, id: u32, values: [sql.Val]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    for i in 0u64..values.len() {
+        if values[i] is .Bytes(data) {
+            if separate_blob(data.len(), w.long_data_threshold) {
+                let pos = 0u64
+                while pos < data.len() {
+                    let n = std.num.min<u64>(LONG_CHUNK, data.len() - pos)
+                    let header = long_header(id, i.to_u16(), n)
+                    write_frame(mut w.socket.channel, mut w.socket.readiness, header, data[pos..(pos + n)], w.until)?
+                    pos = pos + n
+                }
+            }
+        }
+    }
+}
+
+fn Wire.bind(mut w: Wire, id: u32, values: [sql.Val]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let (packet, separate) = execute_packet(id, values, w.max_bytes, w.long_data_threshold)?
+    w.begin_command()?
+    if separate { w.long_values(id, values)? }
+    w.send(packet)?
+}

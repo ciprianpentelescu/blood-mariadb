@@ -1,0 +1,50 @@
+namespace loadtest
+
+// Durations are collected before any printing or sorting. Nearest-rank
+// percentiles are computed per run, pooling all workers' individual timings.
+struct Run {
+    name: str,
+    link: str,
+    round: u64,
+    workers: u64 = 1,
+    bytes: u64 = 0,
+    wall_ns: u64 = 0,
+    idle: u64 = 0,
+    discarded: u64 = 0,
+}
+
+fn rank(samples: [u64], p: u64) -> u64 {
+    samples[(samples.len() * p + 99) / 100 - 1]
+}
+
+fn report(meta: Run, elapsed: u64, move samples: Vec<u64>) needs { std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let n = samples.len()
+    if elapsed == 0 || n == 0 { fail sql.Error.Internal }
+    let total = 0u64
+    for v in samples { total = total + v }
+    samples.sort_by_key(|x: u64| -> u64 { x })
+    let p50 = rank(samples, 50)
+    let p95 = rank(samples, 95)
+    let p99 = rank(samples, 99)
+    let top = samples[n - 1]
+    let name = meta.name
+    let link = meta.link
+    let round = meta.round
+    let workers = meta.workers
+    let bytes = meta.bytes
+    let wall = meta.wall_ns
+    let idle = meta.idle
+    let discarded = meta.discarded
+    std.sys.Stdio.write_out("$name,$link,$round,$workers,$n,$elapsed,$total,$p50,$p95,$p99,$top,$bytes,$wall,$idle,$discarded\n")?
+}
+
+test "nearest ranks include the slowest sample when n is small" {
+    let xs = [2u64, 4, 6, 8]
+    assert rank(xs, 50) == 4 && rank(xs, 95) == 8
+}
+
+test "nearest rank for 100 samples" {
+    let xs = Vec.new<u64>()
+    for i in 1u64..101u64 { xs.push(i) }
+    assert rank(xs, 50) == 50 && rank(xs, 95) == 95 && rank(xs, 99) == 99
+}

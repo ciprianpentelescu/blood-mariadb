@@ -1,0 +1,1 @@
+MariaDB 12.1.2-MariaDB | blood_test | connection 6 | parameter 42

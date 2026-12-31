@@ -1,0 +1,4 @@
+round,transport,rolled_back_value,confirmed_value,down_ns,ready_to_result_ns,open,idle,discarded,down_failures,timeouts,created,reused
+1,tcp,0,1,2000736300,2172300,1,1,2,0,1,3,2
+2,tcp,1,2,2015778900,2306000,1,1,4,0,2,5,4
+3,tcp,2,3,2008658200,1964300,1,1,6,0,3,7,6

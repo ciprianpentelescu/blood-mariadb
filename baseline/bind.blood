@@ -1,0 +1,150 @@
+namespace mariadb
+
+// MariaDB binary protocol field types.
+const DECIMAL: u8 = 0
+const TINY: u8 = 1
+const SHORT: u8 = 2
+const LONG: u8 = 3
+const FLOAT: u8 = 4
+const DOUBLE: u8 = 5
+const NULL_TYPE: u8 = 6
+const TIMESTAMP: u8 = 7
+const LONGLONG: u8 = 8
+const INT24: u8 = 9
+const DATE: u8 = 10
+const TIME: u8 = 11
+const DATETIME: u8 = 12
+const YEAR: u8 = 13
+const BIT: u8 = 16
+const NEWDECIMAL: u8 = 246
+const BLOB: u8 = 252
+const VAR_STRING: u8 = 253
+const GEOMETRY: u8 = 255
+
+fn bind_type(value: sql.Val) -> u8 fails { sql.Error } {
+    match value {
+        .Null => NULL_TYPE,
+        .Bool(_) => TINY,
+        .Int(_) => LONGLONG,
+        .Real(_) => DOUBLE,
+        .Text(_) => VAR_STRING,
+        .Bytes(_) => BLOB,
+        _ => fail sql.Error.Usage,
+    }
+}
+
+fn prefix_bytes(n: u64) -> u64 {
+    if n < 251 { return 1 }
+    if n < 65536 { return 3 }
+    if n < 16777216 { return 4 }
+    9
+}
+
+fn separate_blob(n: u64, threshold: u64) -> bool {
+    threshold != 0 && n >= threshold
+}
+
+// Validate every parameter before allocating a large output or sending the
+// first long-data command. Charge the equivalent inline encoding even for
+// streamed values, so several BLOBs together cannot bypass max_bytes.
+fn plan_bind(values: [sql.Val], limit: u64, threshold: u64) -> (u64, bool) fails { sql.Error } {
+    if values.len() > 65535 || limit < 10 { fail .Usage }
+    if values.len() == 0 { return (10, false) }
+    let size = 11 + (values.len() + 7) / 8 + 2 * values.len()
+    if size > limit { fail .Usage }
+    let streamed = 0u64
+    for v in values {
+        let n: u64 = match v {
+            .Null => 0,
+            .Bool(_) => 1,
+            .Int(_) => 8,
+            .Real(x) => {
+                if (x.to_bits() & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 { fail .Usage }
+                8
+            },
+            .Text(t) => {
+                if t.len() > limit - size { fail .Usage }
+                prefix_bytes(t.len()) + t.len()
+            },
+            .Bytes(d) => {
+                if d.len() > limit - size { fail .Usage }
+                let total = prefix_bytes(d.len()) + d.len()
+                if separate_blob(d.len(), threshold) { streamed = streamed + total }
+                total
+            },
+            _ => fail sql.Error.Usage,
+        }
+        if n > limit - size { fail .Usage }
+        size = size + n
+    }
+    (size - streamed, streamed != 0)
+}
+
+fn encode_bind(id: u32, values: [sql.Val], size: u64, threshold: u64) -> Vec<u8> fails { sql.Error } {
+    let out = Vec.with_capacity<u8>(size)
+    out.push(23) // COM_STMT_EXECUTE
+    out.push_u32_le(id)
+    out.push(0) // no cursor
+    out.push_u32_le(1)
+    if values.len() == 0 { return out }
+    let bytes = (values.len() + 7) / 8
+    for _i in 0u64..bytes { out.push(0) }
+    out.push(1) // send parameter types with every execution
+    for i in 0u64..values.len() {
+        let kind = bind_type(values[i])?
+        if kind == NULL_TYPE {
+            let at = 10 + i / 8
+            out[at] = out[at] | (1u8 << (i % 8).to_u8())
+        }
+        out.push(kind)
+        out.push(0) // signed
+    }
+    for v in values {
+        match v {
+            .Null => (),
+            .Bool(b) => out.push(if b { 1u8 } else { 0u8 }),
+            .Int(n) => out.push_u64_le(n.to_u64()),
+            .Real(x) => out.push_u64_le(x.to_bits()),
+            .Text(t) => {
+                put_len(mut out, t.len())
+                out.push_bytes(t)
+            },
+            .Bytes(d) => if !separate_blob(d.len(), threshold) {
+                put_len(mut out, d.len())
+                out.push_bytes(d)
+            },
+            _ => fail sql.Error.Usage,
+        }
+    }
+    if out.len() != size { fail .Internal }
+    out
+}
+
+fn execute_packet(id: u32, values: [sql.Val], limit: u64, threshold: u64) -> (Vec<u8>, bool) fails { sql.Error } {
+    let (size, separate) = plan_bind(values, limit, threshold)?
+    (encode_bind(id, values, size, threshold)?, separate)
+}
+
+test "execute encodes positional parameters and a bitmap spanning two bytes" {
+    let (v, streamed) = execute_packet(0x04030201, [
+        sql.Val.Null, sql.int(-1), sql.bool(true), sql.text("x"), sql.real(3.5),
+        sql.bytes([0u8, 255u8]), sql.int(0), sql.Val.Null, sql.Val.Null,
+    ], 1024, 0)?
+    assert !streamed
+    assert v[0] == 23 && v[1] == 1 && v[4] == 4 && v[6] == 1
+    assert v[10] == 129 && v[11] == 1 && v[12] == 1
+    assert v[13] == NULL_TYPE && v[15] == LONGLONG && v[23] == BLOB
+    let r = std.bytes.Reader.new(v[31..])
+    assert r.u64_le() == .Some(std.u64.MAX)
+    assert r.u8() == .Some(1)
+    assert take_text(mut r)? == "x"
+    assert std.f64.from_bits(r.u64_le() ?? 0) == 3.5
+}
+
+test "parameters respect packet limits and reject nonfinite floats" {
+    let (empty, _) = execute_packet(1, [], 10, 0)?
+    assert empty.len() == 10
+    assert (try execute_packet(1, [sql.text("too long")], 14, 0)) is .Err(.Usage)
+    let infinity = std.f64.from_bits(0x7ff0000000000000)
+    assert (try execute_packet(1, [sql.real(infinity)], 128, 0)) is .Err(.Usage)
+}

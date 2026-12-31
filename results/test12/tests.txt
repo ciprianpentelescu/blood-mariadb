@@ -1,0 +1,4 @@
+query-v2 test scope=workspace release=true
+mariadb.wire length and packet sequence property (depth 0, Direct) release
+  pass cases=8
+ok listed=0 picked=77 executed=77 passed=77 failed=0 skipped=0 refused=0

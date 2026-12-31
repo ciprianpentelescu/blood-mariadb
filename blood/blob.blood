@@ -1,0 +1,31 @@
+namespace mariadb
+
+/// Transfer a byte buffer to a SQL parameter without cloning the value.
+pub fn owned_blob(move data: std.bytes.Bytes) -> sql.Val {
+    sql.Val.Bytes(std.bytes.Bytes.into_vec(move data))
+}
+
+// Consume the result instead of cloning the column in FromVal<Vec<u8>>.
+fn take_blob(move result: sql.BatchOut) -> Vec<u8> fails { sql.Error } {
+    match move result {
+        .Rows { rows } => {
+            if rows.items.len() == 0 { fail .NotFound }
+            if rows.columns.len() != 1 || rows.items.len() != 1 { fail .Decode }
+            let row = rows.items.try_pop() ?? fail sql.Error.Decode
+            if row.vals.len() != 1 { fail .Decode }
+            let cell = row.vals.try_pop() ?? fail sql.Error.Decode
+            match move cell {
+                .Bytes(data) => move data,
+                _ => fail sql.Error.Decode,
+            }
+        },
+        _ => fail sql.Error.Decode,
+    }
+}
+
+/// Like stmt.scalar<Vec<u8>>(params), moving the only BLOB out of the result.
+/// Requires exactly one non-NULL binary column in one row. sql.InTx applies.
+pub fn scalar_blob(stmt: sql.Stmt, params: [sql.Val]) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    let output = sql.Db.run(.Auto, .Query, stmt.sql(), params, stmt.id())?
+    take_blob(move output)?
+}

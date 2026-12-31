@@ -1,0 +1,196 @@
+namespace loadtest
+
+fn connections(cfg: mariadb.Config, round: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let n = 100u64
+    let samples = Vec.with_capacity<u64>(n)
+    let start = std.perf.now_ns()
+    for _i in 0u64..n {
+        let t = std.perf.now_ns()
+        provide { mariadb.Open(cfg) } {
+            if mariadb.Session.server_id() == 0 { fail sql.Error.Internal }
+        }
+        samples.push(std.perf.now_ns() - t)
+    }
+    let elapsed = std.perf.now_ns() - start
+    report(Run { name: "connect_close", link: transport(cfg), round }, elapsed, move samples)?
+}
+
+fn pool_roundtrips(cfg: mariadb.Config, round: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let pool = mariadb.Pool.open(cfg, 1)?
+    defer mariadb.Pool.close(move pool)
+    let original = provide { mariadb.Checkout(pool) } { mariadb.Session.server_id() }
+    let n = 500u64
+    let samples = Vec.with_capacity<u64>(n)
+    let start = std.perf.now_ns()
+    for i in 0u64..n {
+        let t = std.perf.now_ns()
+        provide { mariadb.Checkout(pool) } {
+            if mariadb.Session.server_id() != original { fail sql.Error.Internal }
+            let v = i.to_i64()
+            if sql"SELECT CAST($v AS SIGNED)".scalar<i64>()? != v { fail sql.Error.Internal }
+        }
+        samples.push(std.perf.now_ns() - t)
+    }
+    let elapsed = std.perf.now_ns() - start
+    let stats = pool.stats()
+    if stats.discarded != 0 || stats.idle != 1 { fail sql.Error.Internal }
+    report(Run { name: "checkout_select_reset", link: transport(cfg), round, idle: stats.idle }, elapsed, move samples)?
+}
+
+@derive(sql.Row)
+struct Data {
+    id: i64,
+    label: str,
+}
+
+fn indexed(i: u64) needs { sql.Db } fails { sql.Error } {
+    let key = ((i * 7919) % 10000 + 1).to_i64()
+    let row = sql"SELECT id, label FROM load_records WHERE id=$key".query_one<Data>()?
+    if row.id != key || row.label != "record-$key" { fail sql.Error.Internal }
+}
+
+fn lookup(i: u64, mode: sql.PrepareMode) needs { sql.Db } fails { sql.Error } {
+    let v = i.to_i64()
+    let q = sql"SELECT CAST($v AS SIGNED)".with_prepare(mode)
+    if q.scalar<i64>()? != v { fail sql.Error.Internal }
+}
+
+fn read_page() needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, label FROM load_records ORDER BY id LIMIT 1000".query_as<Data>()?
+    if rows.len() != 1000 { fail sql.Error.Internal }
+    for i in 0u64..rows.len() {
+        let id = (i + 1).to_i64()
+        if rows[i].id != id || rows[i].label != "record-$id" { fail sql.Error.Internal }
+    }
+}
+
+fn one(name: str, i: u64, data: [u8]) needs { sql.Db, mariadb.Session } fails { sql.Error } {
+    if name == "select_cached" { lookup(i, .Always)? }
+    else if name == "select_uncached" { lookup(i, .Never)? }
+    else if name == "ping" { mariadb.Session.ping()? }
+    else if name == "primary_key" { indexed(i)? }
+    else if name == "rows_1000" { read_page()? }
+    else if name == "blob_64k" || name == "blob_1m" {
+        let v = sql.bytes(data)
+        let echo = sql"SELECT CAST($v AS BINARY)".scalar<Vec<u8>>()?
+        if echo.len() != data.len() || std.bytes.common_prefix_len(data, echo) != data.len() { fail sql.Error.Internal }
+    } else { fail sql.Error.Usage }
+}
+
+fn measure(name: str, link: str, round: u64, n: u64, size: u64) needs {
+    sql.Db, mariadb.Session, std.sys.Stdio
+} fails { sql.Error, std.sys.IoError } {
+    let data = std.bytes.Bytes.zeroed(size)
+    if size != 0 {
+        data.put_u32_le(0, 0x7f1800fa)
+        data.put_u32_le(size - 4, 0x3f1234fe)
+    }
+    for i in 0u64..std.num.min<u64>(n / 10, 100u64) { one(name, i, data)? }
+    let samples = Vec.with_capacity<u64>(n)
+    let start = std.perf.now_ns()
+    for i in 0u64..n {
+        let t = std.perf.now_ns()
+        one(name, i, data)?
+        samples.push(std.perf.now_ns() - t)
+    }
+    let elapsed = std.perf.now_ns() - start
+    report(Run { name: name.clone(), link: link.clone(), round, bytes: size }, elapsed, move samples)?
+}
+
+fn load_records() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMPORARY TABLE load_records(id BIGINT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB", [])?
+    let inserted = sql.exec("INSERT INTO load_records SELECT seq, CONCAT('record-', seq) FROM seq_1_to_10000", [])?
+    if inserted != 10000 { fail sql.Error.Internal }
+}
+
+fn changing_blob(stmt: sql.Stmt, mut data: std.bytes.Bytes, i: u64, consume: bool) needs { sql.Db } fails { sql.Error } {
+    let n = data.len()
+    data.put_u32_le(0, i.to_u32())
+    data.put_u32_le(n / 2 - 1, (i * 3 + 41).to_u32())
+    data.put_u32_le(n - 4, (i + 0xff00ff).to_u32())
+    let echo = if consume {
+        mariadb.scalar_blob(stmt, [sql.bytes(data)])?
+    } else {
+        stmt.scalar<Vec<u8>>([sql.bytes(data)])?
+    }
+    if echo.len() != n || std.bytes.common_prefix_len(data, echo) != n { fail sql.Error.Internal }
+}
+
+// Use an explicit prepared statement. For the changing case include the cost
+// of altering and binding a new value in every timed sample.
+fn measure_binding(name: str, link: str) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let stmt = sql"SELECT CAST(? AS BINARY)".prepare()?
+    let n = 1048576u64
+    let size = std.bytes.Bytes.zeroed(n)
+    size.put_u32_le(0, 0x7f1800fa)
+    size.put_u32_le(n - 4, 0x3f1234fe)
+    let args = [if name == "blob_bound" { sql.bytes(size) } else { sql.Val.Null }]
+    let samples = Vec.with_capacity<u64>(100)
+    let start = 0u64
+    for i in 0u64..110u64 {
+        let t = std.perf.now_ns()
+        if i == 10 { start = t }
+        if name == "blob_bound" {
+            let echo = stmt.scalar<Vec<u8>>(args)?
+            if echo.len() != n || std.bytes.common_prefix_len(size, echo) != n { fail sql.Error.Internal }
+        } else {
+            changing_blob(stmt, mut size, i, name == "blob_moved")?
+        }
+        if i >= 10 { samples.push(std.perf.now_ns() - t) }
+    }
+    let elapsed = std.perf.now_ns() - start
+    report(Run { name: name.clone(), link: link.clone(), round: 1, bytes: n }, elapsed, move samples)?
+}
+
+// Launch a fresh process for each workload. An external observer can then
+// read the process lifetime peaks without pollution by earlier workloads.
+fn memory(cfg: mariadb.Config, name: str) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
+    std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, std.sys.Stdio
+} fails { sql.Error, std.sys.IoError } {
+    if name == "parallel8" { measure_parallel(cfg, 1, 8, 10000)?; return }
+    let link = transport(cfg)
+    provide { mariadb.Open(cfg) } {
+        if name == "open_idle" {
+            measure("select_cached", link, 1, 1, 0)?
+            std.time.sleep(std.time.millis(2000))
+        } else if name == "select_cached" {
+            measure("select_cached", link, 1, 5000, 0)?
+        } else if name == "rows_1000" {
+            load_records()?
+            measure("rows_1000", link, 1, 100, 0)?
+        } else if name == "blob_changed" || name == "blob_bound" || name == "blob_moved" {
+            measure_binding(name, link)?
+        } else if name == "blob_1m" {
+            measure("blob_1m", link, 1, 100, 1048576)?
+        } else { fail sql.Error.Usage }
+    }
+}
+
+fn speed(cfg: mariadb.Config, rounds: u64, with_writes: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let link = transport(cfg)
+    for round in 1u64..(rounds + 1) {
+        connections(cfg, round)?
+        pool_roundtrips(cfg, round)?
+        provide { mariadb.Open(cfg) } {
+            load_records()?
+            measure("ping", link, round, 2000, 0)?
+            if round % 2 == 1 {
+                measure("select_cached", link, round, 5000, 0)?
+                measure("select_uncached", link, round, 5000, 0)?
+            } else {
+                measure("select_uncached", link, round, 5000, 0)?
+                measure("select_cached", link, round, 5000, 0)?
+            }
+            measure("primary_key", link, round, 5000, 0)?
+            measure("rows_1000", link, round, 100, 0)?
+            measure("blob_64k", link, round, 200, 65536)?
+            measure("blob_1m", link, round, 100, 1048576)?
+            if with_writes {
+                measure_writes(link, round, 1, 200)?
+                measure_writes(link, round, 50, 100)?
+            }
+        }
+        for width in [1u64, 2, 4, 8] { measure_parallel(cfg, round, width, 10000)? }
+    }
+}

@@ -1,0 +1,2 @@
+case,transport,round,workers,completed,elapsed_ns,sum_ns,p50_ns,p95_ns,p99_ns,max_ns,bytes_per_op,wall_ns,idle,discarded
+blob_1m,tls,1,1,100,557687700,557587800,5083200,5653500,21033900,22154900,1048576,0,0,0

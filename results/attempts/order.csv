@@ -1,0 +1,11 @@
+client,link,label,attempts
+native,tcp,native-tcp,1000
+native,tls,native-tls,300
+rust,tls,rust-tls,300
+rust,tcp,rust-tcp,1000
+ed25519,tcp,ed25519-tcp,1000
+ed25519,tls,ed25519-tls,300
+node,tls,node-tls,300
+node,tcp,node-tcp,1000
+parsec,tcp,parsec-tcp,1000
+parsec,tls,parsec-tls,300

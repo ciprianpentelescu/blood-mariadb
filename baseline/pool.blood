@@ -1,0 +1,155 @@
+namespace mariadb
+
+/// Lazily opened sessions, bounded by capacity. No network calls under the lock.
+pub struct Pool {
+    priv config: Config,
+    priv capacity: u64,
+    priv state: std.sync.Shared<std.sync.Mutex<Inventory>>,
+}
+
+linear struct Inventory {
+    idle: Vec<Conn>,
+    open: u64,
+    discarded: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub capacity: u64,
+    pub open: u64,
+    pub idle: u64,
+    pub discarded: u64,
+}
+
+pub fn Pool.open(config: Config, capacity: u64) -> Pool fails { sql.Error } {
+    validate(config)?
+    if capacity == 0 || capacity > 1024 || config.database.len() == 0 { fail .Usage }
+    let initial = Inventory { idle: [], open: 0, discarded: 0 }
+    Pool { config: config.clone(), capacity, state: std.sync.Shared.new_mutex<Inventory>(move initial) }
+}
+
+pub fn Pool.stats(pool: Pool) -> Stats {
+    let capacity = pool.capacity
+    std.sync.Shared.with_mutex<Inventory, Stats>(pool.state, |mut s: Inventory| -> Stats {
+        Stats { capacity, open: s.open, idle: s.idle.len(), discarded: s.discarded }
+    })
+}
+
+/// Combined capacity of MariaDB receive buffers in currently idle sessions.
+/// This excludes packet objects, the SQL cache, the TLS layer and OS buffers.
+pub fn Pool.idle_buffer_bytes(pool: Pool) -> u64 {
+    std.sync.Shared.with_mutex<Inventory, u64>(pool.state, |mut s: Inventory| -> u64 {
+        let total = 0u64
+        for i in 0u64..s.idle.len() { total = total + s.idle[i].buffer_capacity() }
+        total
+    })
+}
+
+pub fn Pool.close(move pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Pool { state, .. } = move pool
+    // Pool never clones or exposes its Shared handle. It is the only owner.
+    let inventory = loop (owner: std.sync.Shared<std.sync.Mutex<Inventory>> = move state) {
+        match move std.sync.Shared.try_unwrap_mutex<Inventory>(move owner) {
+            .Ok(value) => break move value,
+            .Err(handle) => continue(move handle),
+        }
+    }
+    let Inventory { idle, .. } = move inventory
+    for c in move idle { c.close() }
+}
+
+fn reserve(pool: Pool) -> Option<Conn> fails { sql.Error } {
+    let limit = pool.capacity
+    std.sync.Shared.with_mutex<Inventory, Option<Conn>>(pool.state, |mut s: Inventory| -> Option<Conn> {
+        if s.idle.len() > 0 { return s.idle.try_pop() }
+        if s.open == limit { fail sql.Error.Busy }
+        s.open = s.open + 1
+        .None
+    })
+}
+
+fn unreserve(pool: Pool, discarded: bool) {
+    std.sync.Shared.with_mutex<Inventory, ()>(pool.state, |mut s: Inventory| -> () {
+        s.open = s.open - 1
+        if discarded { s.discarded = s.discarded.wrapping_add(1) }
+    })
+}
+
+fn checkout(pool: Pool) -> std.sync.Mutex<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let slot = reserve(pool)?
+    if move slot is .Some(conn) {
+        if (try conn.ping()).is_ok() { return std.sync.Mutex.new<Conn>(move conn) }
+        conn.close()
+        // The reservation remains held while we replace the stale socket.
+        std.sync.Shared.with_mutex<Inventory, ()>(pool.state, |mut s: Inventory| -> () { s.discarded = s.discarded.wrapping_add(1) })
+    }
+    errdefer unreserve(pool, false)
+    new_session(pool.config)?
+}
+
+fn reset(mut c: Conn, database: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if c.broken || c.active != 0 { fail .Connection }
+    c.start()?
+    errdefer { c.broken = true }
+    c.wire.command([31u8])? // COM_RESET_CONNECTION
+    let reset_reply = c.wire.receive()?
+    let _ = ok_packet(reset_reply)?
+    c.cache.clear()
+    c.insert_id = 0
+    // COM_RESET_CONNECTION preserves the selected schema. Restore it explicitly.
+    let select_db = Vec.new<u8>()
+    select_db.push(2) // COM_INIT_DB
+    select_db.push_bytes(database)
+    c.wire.command(select_db)?
+    let db_reply = c.wire.receive()?
+    let _ = ok_packet(db_reply)?
+    c.wire.simple("SET NAMES utf8mb4")?
+    if (c.wire.status & 2) == 0 { c.wire.simple("SET autocommit=1")? }
+    if (c.wire.status & 3) != 2 || c.wire.input.len() != c.wire.offset { fail .Connection }
+    c.wire.trim_input(std.num.min<u64>(65536, c.wire.retain_bytes))
+}
+
+fn checkin(pool: Pool, move session: std.sync.Mutex<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let conn = session.into_inner()
+    if (try reset(mut conn, pool.config.database)).is_err() {
+        conn.close()
+        unreserve(pool, true)
+        return
+    }
+    std.sync.Shared.with_mutex<Inventory, ()>(pool.state, |mut s: Inventory| -> () { s.idle.push(move conn) })
+}
+
+/// Holds one exclusive session for the block, including all of its transactions.
+/// Fails with sql.Error.Busy immediately when every slot is in use.
+pub layer Checkout(pool: Pool): sql.Db, Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let session: std.sync.Mutex<Conn> = checkout(pool)?
+    defer checkin(pool, move session)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        session.with(|mut c: Conn| -> sql.BatchOut { c.run(tx, kind, s, params, stmt_id)? })
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        session.with(|mut c: Conn| -> u64 { c.begin(mode)? })
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.commit(tx_id)? })
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.rollback(tx_id)? })
+    }
+    fn ping() fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.ping()? })
+    }
+    fn server_id() -> u32 { session.with(|mut c: Conn| -> u32 { c.server_id() }) }
+    fn server_version() -> str { session.with(|mut c: Conn| -> str { c.server_version() }) }
+    fn last_insert_id() -> u64 { session.with(|mut c: Conn| -> u64 { c.last_insert_id() }) }
+    fn last_error() -> Option<ServerError> {
+        session.with(|mut c: Conn| -> Option<ServerError> { c.last_error() })
+    }
+    fn commit_uncertain() -> bool { session.with(|mut c: Conn| -> bool { c.commit_uncertain() }) }
+    fn is_broken() -> bool { session.with(|mut c: Conn| -> bool { c.is_broken() }) }
+    fn buffer_capacity() -> u64 { session.with(|mut c: Conn| -> u64 { c.buffer_capacity() }) }
+    fn cached_statements() -> u64 { session.with(|mut c: Conn| -> u64 { c.cache.len() }) }
+}

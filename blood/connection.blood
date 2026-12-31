@@ -1,0 +1,230 @@
+namespace mariadb
+
+/// A single server session. Use defer Conn.close(move conn) after connect().
+pub linear struct Conn {
+    priv wire: Wire,
+    priv server_id: u32,
+    priv version: str,
+    priv timeout_ms: u64,
+    priv born_at: u64,
+    priv idle_since: u64,
+    priv cache_limit: u64,
+    priv cache: Vec<Cached>,
+    priv broken: bool,
+    priv uncertain: bool,
+    priv rollback_only: bool,
+    priv verify_status: bool,
+    priv active: u64,
+    priv next_tx: u64,
+    priv tx_origin: u64,
+    priv insert_id: u64,
+}
+
+pub fn connect(config: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    connect_before(config, std.u64.MAX)?
+}
+
+fn connect_before(config: Config, until: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let (wire, hello) = open_wire(config, until)?
+    // Session IDs can repeat after a restart. Offset the counter with
+    // the greeting nonce. This is a mistake detector, not authentication.
+    let nonce = std.bytes.Reader.new(hello.seed)
+    let origin = nonce.u32_le() ?? 0u32
+    Conn {
+        wire: move wire, server_id: hello.id, version: hello.version,
+        timeout_ms: config.timeout_ms, born_at: std.sys.Clock.now(), idle_since: 0,
+        cache_limit: config.cache_size, cache: [], broken: false, uncertain: false, rollback_only: false, verify_status: false, active: 0, next_tx: 1, tx_origin: origin.to_u64(), insert_id: 0,
+    }
+}
+
+pub fn Conn.close(move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    conn.close_before(std.u64.MAX)
+}
+
+fn Conn.close_before(move conn: Conn, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Conn {
+        wire, server_id: _, version: _, timeout_ms: _, born_at: _, idle_since: _, cache_limit: _,
+        cache: _, broken, uncertain: _, rollback_only: _, verify_status: _, active: _, next_tx: _, tx_origin: _, insert_id: _,
+    } = move conn
+    if !broken {
+        wire.until = std.num.min<u64>(deadline(250), until)
+        wire.command([1u8]) ?? () // COM_QUIT releases all statements and rolls back an open transaction.
+    }
+    wire.close()
+}
+
+pub fn Conn.server_id(c: Conn) -> u32 { c.server_id }
+pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
+pub fn Conn.last_insert_id(c: Conn) -> u64 { c.insert_id }
+pub fn Conn.last_error(c: Conn) -> Option<ServerError> { c.wire.last_error.clone() }
+pub fn Conn.buffer_capacity(c: Conn) -> u64 { c.wire.input.cap() }
+/// True if the connection failed to receive a conclusive reply to COMMIT.
+/// Reconcile with a fresh session before deciding whether a retry is safe.
+pub fn Conn.commit_uncertain(c: Conn) -> bool { c.uncertain }
+/// COM_STMT_EXECUTE may have reached MariaDB but no final reply was decoded.
+/// This includes statements in autocommit mode, including those returning rows.
+pub fn Conn.execution_uncertain(c: Conn) -> bool { c.wire.execution_uncertain }
+pub fn Conn.rollback_only(c: Conn) -> bool { c.rollback_only }
+pub fn Conn.is_broken(c: Conn) -> bool { c.broken }
+
+fn Conn.check_status(mut c: Conn) fails { sql.Error } {
+    if ((c.wire.status & 1) != 0) != (c.active != 0) || (c.wire.status & 2) == 0 {
+        c.broken = true
+        fail .Transaction
+    }
+    c.verify_status = false
+}
+
+fn Conn.probe_status(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    errdefer { c.broken = true }
+    c.wire.command([14u8])?
+    let packet = c.wire.receive()?
+    c.wire.status = ok_packet(packet)?.status
+    c.check_status()?
+}
+
+fn Conn.start(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if c.broken { fail .Connection }
+    c.wire.last_error = .None
+    c.wire.execution_uncertain = false
+    c.wire.until = deadline(c.timeout_ms)
+    // ERR packets carry no transaction status. Confirm it before another
+    // user command can accidentally run outside the intended transaction.
+    if c.verify_status { c.probe_status()? }
+}
+
+fn Conn.reject(mut c: Conn, error: sql.Error) -> sql.Error {
+    // A server ERR terminates the current response. A local framing or I/O
+    // failure can leave unread bytes and the socket must never be reused.
+    if c.wire.last_error is .Some(e) {
+        c.wire.execution_uncertain = false
+        if c.active != 0 { c.verify_status = true }
+        if e.code == 1213 || (e.code == 1205 && c.active != 0) || error is sql.Error.Connection { c.broken = true }
+    } else if !(error is sql.Error.Usage) {
+        c.broken = true
+    }
+    error
+}
+
+pub fn Conn.ping(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    c.ping_before(std.u64.MAX)?
+}
+
+fn Conn.ping_before(mut c: Conn, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if c.broken { fail .Connection }
+    c.wire.last_error = .None
+    c.wire.execution_uncertain = false
+    c.wire.until = std.num.min<u64>(deadline(c.timeout_ms), until)
+    defer c.wire.finish_input()
+    c.probe_status()?
+}
+
+// Exact SQL is part of the key. Request id zero always bypasses the cache.
+fn Conn.statement(mut c: Conn, key: u64, text: str, cacheable: bool) -> Statement needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if !cacheable { return c.wire.prepare(text)? }
+    for i in 0u64..c.cache.len() {
+        if c.cache[i].key == key && c.cache[i].text == text {
+            let item = c.cache.try_remove(i) ?? fail sql.Error.Internal
+            let stmt = item.stmt
+            c.cache.push(item)
+            return stmt
+        }
+    }
+    if c.cache.len() >= c.cache_limit {
+        let old = c.cache.try_remove(0) ?? fail sql.Error.Internal
+        c.wire.release(old.stmt.id)?
+    }
+    let stmt = c.wire.prepare(text)?
+    c.cache.push(Cached { key, text: text.clone(), stmt })
+    stmt
+}
+
+fn Conn.check_scope(c: Conn, scope: sql.TxScope) fails { sql.Error } {
+    match scope {
+        .Auto => if c.active != 0 { fail .Transaction },
+        .In(id) => if id == 0 || c.active != id { fail .Transaction },
+    }
+}
+
+pub fn Conn.run(mut c: Conn, scope: sql.TxScope, kind: sql.BatchKind, text: str, values: [sql.Val], key: u64) -> sql.BatchOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    c.check_scope(scope)?
+    c.start()?
+    defer c.wire.finish_input()
+    if c.rollback_only { fail .Transaction }
+    if text.len() == 0 || text.len() >= c.wire.max_bytes || !no_nul(text) { fail .Usage }
+    let (stable, permitted) = statement_policy(text, c.active != 0)
+    if !permitted {
+        c.rollback_only = true
+        fail .Transaction
+    }
+    if !stable {
+        while c.cache.len() > 0 {
+            let item = c.cache.try_pop() ?? fail sql.Error.Internal
+            c.wire.release(item.stmt.id) catch { e => fail c.reject(e) }
+        }
+    }
+    let cached = stable && key != 0 && c.cache_limit != 0 && text.len() <= 65536
+    let stmt = c.statement(key, text, cached) catch { e => fail c.reject(e) }
+    let result = try c.wire.execute(stmt, kind, values)
+    if result is .Err(err) { let _ = c.reject(err) }
+    if !cached && !c.broken && (try c.wire.release(stmt.id)).is_err() {
+        // A failed no-reply COM_STMT_CLOSE cannot change an already
+        // confirmed write into a failed operation.
+        c.broken = true
+    }
+    let (output, id) = result?
+    c.check_status()?
+    c.insert_id = id
+    output
+}
+
+pub fn Conn.begin(mut c: Conn, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if c.active != 0 || c.next_tx > 0xffffffffu64 { fail .Transaction }
+    c.start()?
+    defer c.wire.finish_input()
+    let statement = match mode {
+        .ReadOnly => "START TRANSACTION READ ONLY",
+        .Deferred => "START TRANSACTION",
+        .Immediate => "START TRANSACTION READ WRITE",
+        .Exclusive => fail sql.Error.Usage,
+    }
+    c.wire.simple(statement) catch { e => fail c.reject(e) }
+    if (c.wire.status & 3) != 3 {
+        c.broken = true
+        fail .Transaction
+    }
+    // A transaction number from another live connection on this server
+    // must not identify a transaction on this session.
+    let serial = (c.tx_origin + c.next_tx - 1) % 0xffffffffu64 + 1
+    c.active = (c.server_id.to_u64() << 32) | serial
+    c.next_tx = c.next_tx + 1
+    c.active
+}
+
+fn Conn.finish(mut c: Conn, id: u64, commit: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    c.check_scope(.In(id))?
+    if commit && c.rollback_only { fail .Transaction }
+    c.start()?
+    defer c.wire.finish_input()
+    errdefer { c.broken = true }
+    // Do not mark an attempt if a local check fails before any write.
+    c.wire.begin_command()?
+    c.uncertain = commit
+    // Override both CHAIN and RELEASE settings inherited from the server.
+    let command = if commit { "COMMIT AND NO CHAIN NO RELEASE" } else { "ROLLBACK AND NO CHAIN NO RELEASE" }
+    c.wire.send_query(command)?
+    let reply = c.wire.receive() catch {
+        e => {
+            if c.wire.last_error is .Some(_) { c.uncertain = false }
+            fail e
+        }
+    }
+    c.wire.status = ok_packet(reply)?.status
+    if (c.wire.status & 3) != 2 { fail .Transaction }
+    c.uncertain = false
+    c.rollback_only = false
+    c.active = 0
+}
+
+pub fn Conn.commit(mut c: Conn, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } { c.finish(id, true)? }
+pub fn Conn.rollback(mut c: Conn, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } { c.finish(id, false)? }

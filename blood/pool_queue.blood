@@ -1,0 +1,171 @@
+namespace mariadb
+
+/// Optional backpressure and rotation. All time values are in milliseconds.
+/// acquire_ms=0 preserves immediate Busy at capacity. Positive values impose
+/// one deadline on the queue, idle ping and connection handshake together.
+@derive(Copy, Eq, Show)
+pub struct PoolOptions {
+    pub acquire_ms: u64 = 0,
+    pub max_waiters: u64 = 64,
+    pub max_idle_ms: u64 = 0,
+    pub max_lifetime_ms: u64 = 0,
+}
+
+fn PoolOptions.check(o: PoolOptions) fails { sql.Error } {
+    if o.acquire_ms > 86400000 || o.max_waiters > 4096 ||
+        o.max_idle_ms > 31536000000 || o.max_lifetime_ms > 31536000000 { fail .Usage }
+}
+
+/// A snapshot of this pool, never including SQL, credentials or bind data.
+/// open includes in-progress opens. discarded counts bad sessions only.
+/// expired and drained are deliberate retirements, separate from errors.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub capacity: u64,
+    pub open: u64 = 0,
+    pub idle: u64 = 0,
+    pub discarded: u64 = 0,
+    pub waiting: u64 = 0,
+    pub busy: u64 = 0,
+    pub timeouts: u64 = 0,
+    pub draining: bool = false,
+}
+
+/// Lifetime counters. Successful admissions are created + reused.
+/// failed excludes Busy, timeouts and deliberate shutdown.
+@derive(Copy, Eq, Show)
+pub struct PoolCounters {
+    pub peak_waiting: u64 = 0,
+    pub peak_open: u64 = 0,
+    pub queued: u64 = 0,
+    pub failed: u64 = 0,
+    pub created: u64 = 0,
+    pub reused: u64 = 0,
+    pub expired: u64 = 0,
+    pub drained: u64 = 0,
+}
+
+linear struct Ticket {
+    id: u64,
+    ready: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+fn Ticket.wake(t: Ticket) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(t.ready, |flag: std.sync.WaitFlag| -> () { flag.notify_all() })
+}
+
+fn Ticket.close(move t: Ticket) {
+    let Ticket { ready, .. } = move t
+    std.sync.Shared.release<std.sync.WaitFlag>(move ready)
+}
+
+linear struct Inventory {
+    idle: Vec<Conn>,
+    stats: Stats,
+    counters: PoolCounters,
+    queue: Vec<Ticket>,
+    next_id: u64,
+}
+
+// A returned slot belongs to the oldest ticket even before that thread
+// resumes. Do not count the same slot as both free and waiting. Physical
+// tickets remain bounded by capacity + max_waiters, including handoffs.
+priv fn pending_count(tickets: u64, free: u64) -> u64 {
+    std.u64.saturating_sub(tickets, free)
+}
+
+fn Inventory.pending(s: Inventory) -> u64 {
+    if s.stats.draining { return s.queue.len() }
+    pending_count(s.queue.len(), s.idle.len() + (s.stats.capacity - s.stats.open))
+}
+
+fn Inventory.available(s: Inventory) -> bool {
+    s.idle.len() != 0 || s.stats.open < s.stats.capacity
+}
+
+fn Inventory.wake_next(s: Inventory) {
+    if s.queue.len() > 0 && s.available() { s.queue[0].wake() }
+}
+
+// Only the queue head can take a free slot while other callers are waiting.
+fn Inventory.claim(mut s: Inventory) -> Option<Conn> {
+    if s.idle.len() > 0 { return s.idle.try_pop() }
+    s.stats.open = s.stats.open + 1
+    s.counters.peak_open = std.num.max<u64>(s.counters.peak_open, s.stats.open)
+    .None
+}
+
+linear enum Admission {
+    Granted(Option<Conn>),
+    Queued(Ticket),
+    Denied(sql.Error),
+}
+
+fn Inventory.admit(mut s: Inventory, limit: u64) -> Admission {
+    if s.stats.draining { return .Denied(.Connection) }
+    if s.queue.len() == 0 && s.available() { return .Granted(s.claim()) }
+    if limit == 0 || s.pending() >= limit {
+        s.stats.busy = s.stats.busy.wrapping_add(1)
+        return .Denied(.Busy)
+    }
+    let id = s.next_id
+    s.next_id = id.wrapping_add(1)
+    let ready = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let other = std.sync.Shared.share<std.sync.WaitFlag>(ready)
+    s.queue.push(Ticket { id, ready: move other })
+    s.counters.queued = s.counters.queued.wrapping_add(1)
+    s.counters.peak_waiting = std.num.max<u64>(s.counters.peak_waiting, s.pending())
+    .Queued(Ticket { id, ready: move ready })
+}
+
+// Always unlink a waiting ticket, including on timeout, cancellation or drain.
+// An expired head passes the signal to the next waiter without taking a slot.
+priv fn Inventory.collect(mut s: Inventory, id: u64, stopped: bool, timed_out: bool) -> Option<Conn> fails { sql.Error } {
+    let i = 0u64
+    while i < s.queue.len() && s.queue[i].id != id { i = i + 1 }
+    let ticket = s.queue.try_remove(i) ?? fail sql.Error.Internal
+    ticket.close()
+    defer s.wake_next()
+    if s.stats.draining || stopped { fail .Connection }
+    if timed_out {
+        s.stats.timeouts = s.stats.timeouts.wrapping_add(1)
+        fail .Timeout
+    }
+    if i != 0 || !s.available() { fail .Internal }
+    s.claim()
+}
+
+fn wait_ticket(pool: Pool, move ticket: Ticket, until: u64) -> Option<Conn> needs { std.sys.Clock } fails { sql.Error } {
+    defer Ticket.close(move ticket)
+    let id = ticket.id
+    let ns = std.u64.saturating_sub(until, std.sys.Clock.now())
+    let woke = ns != 0 && std.sync.Shared.with<std.sync.WaitFlag, bool>(ticket.ready, |flag: std.sync.WaitFlag| -> bool {
+        flag.wait_cancel(.Some(ns))
+    })
+    let stopped = std.tasks.scope_cancelled()
+    let timed_out = !woke || std.sys.Clock.now() >= until
+    std.sync.Shared.with_mutex<Inventory, Option<Conn>>(pool.state, |mut s: Inventory| -> Option<Conn> {
+        s.collect(id, stopped, timed_out)?
+    })
+}
+
+fn reserve(pool: Pool, until: u64) -> Option<Conn> needs { std.sys.Clock } fails { sql.Error } {
+    let limit = if pool.options.acquire_ms == 0 { 0u64 } else { pool.options.max_waiters }
+    let request = std.sync.Shared.with_mutex<Inventory, Admission>(pool.state, |mut s: Inventory| -> Admission {
+        s.admit(limit)
+    })
+    match move request {
+        .Denied(e) => fail e,
+        .Granted(slot) => move slot,
+        .Queued(ticket) => wait_ticket(pool, move ticket, until)?,
+    }
+}
+
+test "returning a slot reserves the FIFO head without charging a second place" {
+    assert pending_count(6, 0) == 6
+    assert pending_count(6, 1) == 5
+    assert pending_count(7, 1) == 6
+    assert pending_count(8, 2) == 6
+    assert pending_count(0, 2) == 0
+    assert pending_count(1, 2) == 0
+}

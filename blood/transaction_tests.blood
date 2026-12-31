@@ -1,0 +1,209 @@
+namespace mariadb
+
+fn transaction_guards(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { Open(cfg) } {
+        let uid = Session.server_id()
+        let name = "blood_guard_$uid"
+        let _ = sql.exec("CREATE TABLE $name(n INT PRIMARY KEY) ENGINE=InnoDB", [])?
+        defer { let _ = (try sql.exec("DROP TABLE $name", [])).ok() }
+        let _ = sql.exec("INSERT INTO $name VALUES (0)", [])?
+        let c = connect(cfg)?
+        defer Conn.close(move c)
+        for forbidden in ["CREATE TABLE $name(n INT)", "ALTER TABLE $name ADD COLUMN n INT",
+            " /* trace */ TRUNCATE $name", "SET autocommit=1", "COMMIT", "ROLLBACK", "START TRANSACTION"] {
+            let tx = c.begin(.Deferred)?
+            let _ = c.run(.In(tx), .Exec, "UPDATE $name SET n=n+1", [], 1)?
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 0
+            assert (try c.run(.In(tx), .Exec, forbidden, [], 0)) is .Err(.Transaction)
+            assert c.last_error() is .None && !c.is_broken()
+            assert c.rollback_only() && !c.execution_uncertain()
+            assert (try c.run(.In(tx), .Exec, "UPDATE $name SET n=2", [], 0)) is .Err(.Transaction)
+            assert (try c.commit(tx)) is .Err(.Transaction)
+            assert !c.commit_uncertain()
+            c.rollback(tx)?
+            assert !c.rollback_only()
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 0
+        }
+        let tx = c.begin(.Deferred)?
+        let _ = c.run(.In(tx), .Exec, "/*trace*/ UPDATE $name SET n=n+1", [], 8)?
+        assert (try c.run(.In(tx), .Exec, "INSERT INTO $name VALUES (1)", [], 0)) is .Err(.UniqueViolation)
+        assert !c.execution_uncertain()
+        assert c.last_error() is .Some(e) && e.code == 1062
+        let _ = c.run(.In(tx), .Exec, "UPDATE $name SET n=n+1", [], 1)?
+        assert sql.scalar<i64>("SELECT n FROM $name", [])? == 0
+        c.commit(tx)?
+        assert sql.scalar<i64>("SELECT n FROM $name", [])? == 2
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live transaction guard blocks implicit commits before prepare and checks status after ERR" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        transaction_guards(test_config()?)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live transaction guard also isolates failed DDL over TLS" {
+    provide { std.sys.Host, ExperimentalTls } {
+        if !fault_enabled() || std.sys.Env.var("BLOOD_MARIA_TEST_CA") is .None { return }
+        let cfg = test_config()?
+        cfg.host = "localhost"
+        cfg.security = .TlsPem(std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage)
+        transaction_guards(cfg)?
+    }
+}
+
+@tag("live")
+test "live transaction guard rollback-only survives a caught error in sql.tx" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let _ = sql.exec("CREATE TEMPORARY TABLE guarded_tx (n INT) ENGINE=InnoDB", [])?
+            let result = try sql.tx(|mut tx: sql.Tx| -> () {
+                let id = tx.id()
+                provide { sql.InTx(id) } {
+                    let _ = sql.exec("INSERT INTO guarded_tx VALUES (1)", [])?
+                    assert (try sql.exec("TRUNCATE guarded_tx", [])) is .Err(.Transaction)
+                    assert Session.rollback_only() && !Session.is_broken()
+                }
+            })
+            assert result is .Err(.Transaction)
+            assert !Session.rollback_only() && !Session.is_broken()
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM guarded_tx", [])? == 0
+            assert !Session.execution_uncertain() && !Session.commit_uncertain()
+        }
+    }
+}
+
+@tag("live")
+test "live transaction guard overrides session defaults for chain and release" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let original = Session.server_id()
+            let _ = sql.exec("CREATE TEMPORARY TABLE completion_tx (n INT) ENGINE=InnoDB", [])?
+            let count = 0i64
+            for mode in [1i64, 2i64] {
+                let _ = sql.exec("SET SESSION completion_type=$mode", [])?
+                for commit in [true, false] {
+                    let id = sql.Db.begin(.Deferred)?
+                    let _ = sql.Db.run(.In(id), .Exec, "INSERT INTO completion_tx VALUES (42)", [], 3)?
+                    if commit { sql.Db.commit(id)?; count = count + 1 } else { sql.Db.rollback(id)? }
+                    Session.ping()?
+                    assert Session.server_id() == original
+                    assert !Session.commit_uncertain() && !Session.is_broken()
+                    assert sql.scalar<i64>("SELECT COUNT(*) FROM completion_tx", [])? == count
+                    assert sql.scalar<i64>("SELECT CAST(@@in_transaction AS SIGNED)", [])? == 0
+                }
+            }
+        }
+    }
+}
+
+@tag("live")
+test "live transaction guard rejects cross-session and stale transaction IDs" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let a = connect(cfg)?
+        defer Conn.close(move a)
+        let b = connect(cfg)?
+        defer Conn.close(move b)
+        let left = a.begin(.Deferred)?
+        let right = b.begin(.Deferred)?
+        assert left != right
+        assert (try b.commit(left)) is .Err(.Transaction)
+        assert (try a.rollback(right)) is .Err(.Transaction)
+        assert (try a.run(.In(right), .Query, "SELECT 42", [], 0)) is .Err(.Transaction)
+        assert !a.is_broken() && !b.is_broken()
+        a.rollback(left)?
+        b.commit(right)?
+        let next = a.begin(.Deferred)?
+        assert next != left
+        assert (try a.commit(left)) is .Err(.Transaction)
+        a.rollback(next)?
+    }
+}
+
+@tag("live")
+test "live transaction guard distinguishes lost autocommit reply from cleanup loss" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let uid = Session.server_id()
+            let name = "blood_autocommit_$uid"
+            let _ = sql.exec("CREATE TABLE $name(n INT) ENGINE=InnoDB", [])?
+            defer { let _ = (try sql.exec("DROP TABLE $name", [])).ok() }
+            let _ = sql.exec("INSERT INTO $name VALUES (0)", [])?
+            let c = connect(cfg)?
+            defer Conn.close(move c)
+            let update = "UPDATE $name SET n=n+?"
+            let _ = c.run(.Auto, .Exec, update, [sql.int(0)], 7)?
+            assert !c.execution_uncertain()
+            assert (try c.run(.Auto, .Exec, update, [], 7)) is .Err(.Usage)
+            assert !c.execution_uncertain()
+            let result = provide { InterruptedIo(.Receive) } {
+                try c.run(.Auto, .Exec, update, [sql.int(1)], 7)
+            }
+            assert result is .Err(.Connection)
+            assert c.execution_uncertain() && c.is_broken() && !c.commit_uncertain()
+            assert (try c.ping()) is .Err(.Connection)
+            assert c.execution_uncertain()
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 1
+            let d = connect(cfg)?
+            defer Conn.close(move d)
+            let confirmed = provide { InterruptedIo(.Cleanup) } {
+                d.run(.Auto, .Exec, update, [sql.int(1)], 0)?
+            }
+            assert confirmed is .Exec { changes: 1 }
+            assert d.is_broken() && !d.execution_uncertain()
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 2
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live transaction guard retires the losing InnoDB lock owner and rolls back earlier writes" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        provide { Open(cfg) } {
+            let uid = Session.server_id()
+            let name = "blood_nowait_$uid"
+            let _ = sql.exec("CREATE TABLE $name(id INT PRIMARY KEY, n INT) ENGINE=InnoDB", [])?
+            defer { let _ = (try sql.exec("DROP TABLE $name", [])).ok() }
+            let _ = sql.exec("INSERT INTO $name VALUES (1,0),(2,0)", [])?
+            let owner = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(owner), .Exec, "UPDATE $name SET n=n+1 WHERE id=1", [], 0)?
+            let lost = provide { Checkout(pool) } {
+                let other = sql.Db.begin(.Deferred)?
+                let _ = sql.Db.run(.In(other), .Exec, "UPDATE $name SET n=n+10 WHERE id=2", [], 0)?
+                let result = try sql.Db.run(.In(other), .Query, "SELECT n FROM $name WHERE id=1 FOR UPDATE NOWAIT", [], 0)
+                assert result is .Err(.Timeout)
+                assert Session.last_error() is .Some(e) && e.code == 1205
+                assert Session.is_broken() && !Session.commit_uncertain() && !Session.execution_uncertain()
+                assert (try sql.Db.commit(other)) is .Err(.Connection)
+                Session.server_id()
+            }
+            assert pool.stats().discarded == 1 && pool.stats().open == 0
+            sql.Db.commit(owner)?
+            provide { Checkout(pool) } {
+                assert Session.server_id() != lost
+                assert sql.scalar<i64>("SELECT n FROM $name WHERE id=1", [])? == 1
+                // A locking update waits for the retired socket's rollback.
+                assert sql.exec("UPDATE $name SET n=n+1 WHERE id=2 AND n=0", [])? == 1
+                assert sql.scalar<i64>("SELECT n FROM $name WHERE id=2", [])? == 1
+            }
+        }
+    }
+}

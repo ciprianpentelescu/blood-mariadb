@@ -1,0 +1,59 @@
+namespace mariadb
+
+// Run only on an isolated, temporary blood_test instance with the old driver.
+// These assertions describe 0.3.0 behavior that the new driver must prevent.
+@tag("live")
+test "old driver observation failed DDL can commit a prior update" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let uid = Session.server_id()
+            let name = "blood_before_$uid"
+            let _ = sql.exec("CREATE TABLE $name(n INT) ENGINE=InnoDB", [])?
+            defer { let _ = (try sql.exec("DROP TABLE $name", [])).ok() }
+            let _ = sql.exec("INSERT INTO $name VALUES (0)", [])?
+            let c = connect(cfg)?
+            defer Conn.close(move c)
+            let id = c.begin(.Deferred)?
+            let _ = c.run(.In(id), .Exec, "UPDATE $name SET n=n+1", [], 0)?
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 0
+            assert (try c.run(.In(id), .Exec, "CREATE TABLE $name(n INT)", [], 0)) is .Err(_)
+            assert c.last_error() is .Some(e) && e.code == 1050
+            c.rollback(id)?
+            assert sql.scalar<i64>("SELECT n FROM $name", [])? == 1
+        }
+    }
+}
+
+@tag("live")
+test "old driver observation completion type chains the next transaction" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let _ = sql.exec("SET SESSION completion_type=1", [])?
+            let id = sql.Db.begin(.Deferred)?
+            assert (try sql.Db.commit(id)) is .Err(.Transaction)
+            assert Session.commit_uncertain() && Session.is_broken()
+        }
+    }
+}
+
+@tag("live")
+test "old driver observation equal transaction numbers on different sessions" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let a = connect(cfg)?
+        defer Conn.close(move a)
+        let b = connect(cfg)?
+        defer Conn.close(move b)
+        let left = a.begin(.Deferred)?
+        let right = b.begin(.Deferred)?
+        assert a.server_id() != b.server_id()
+        assert left == right
+        b.commit(left)?
+        a.rollback(right)?
+    }
+}

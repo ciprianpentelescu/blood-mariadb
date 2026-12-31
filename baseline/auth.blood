@@ -1,0 +1,155 @@
+namespace mariadb
+
+/// No implicit TLS downgrade. Plaintext works only on loopback.
+pub enum Security {
+    Loopback,
+    SystemTls,
+    TlsPem(str),
+}
+
+/// Authentication is pinned per account. Modern modes require an exact switch.
+@derive(Copy, Eq, Show)
+pub enum Auth {
+    Native,
+    Ed25519,
+    Parsec,
+}
+
+pub fn Auth.parse(name: str) -> Auth fails { sql.Error } {
+    if name == "native" || name == NATIVE { return .Native }
+    if name == "ed25519" { return .Ed25519 }
+    if name == "parsec" { return .Parsec }
+    fail .Usage
+}
+
+/// Per-session configuration. Deliberately excludes Show because it owns a password.
+pub struct Config {
+    pub user: str,
+    pub password: str,
+    pub database: str = "",
+    pub host: str = "127.0.0.1",
+    pub auth: Auth = .Native,
+    pub security: Security = .Loopback,
+    pub port: u16 = 3306,
+    pub connect_ms: u64 = 5000,
+    pub timeout_ms: u64 = 15000,
+    pub max_bytes: u64 = 33554432,
+    pub cache_size: u64 = 16,
+    pub max_rows: u64 = 100000,
+    /// Number of result values per query, including NULLs.
+    pub max_cells: u64 = 1048576,
+    /// Upper bound for an empty receive buffer kept between calls. Zero releases it.
+    pub retain_bytes: u64 = 2097152,
+    /// Send large binary parameters separately. Zero forces inline binding.
+    pub long_data_threshold: u64 = 262144,
+}
+
+fn validate(c: Config) fails { sql.Error } {
+    if c.host.len() == 0 || !no_nul(c.host) { fail .Usage }
+    if c.security is .Loopback && c.host != "127.0.0.1" && c.host != "localhost" && c.host != "::1" { fail .Usage }
+    if c.user.len() == 0 || c.user.len() > 512 || c.database.len() > 256 || c.port == 0 { fail .Usage }
+    // Blood's public signing API takes exactly 32 bytes. Never truncate,
+    // hash or pad a password to make it fit the MariaDB ed25519 plugin.
+    if c.auth is .Ed25519 && c.password.len() != 32 { fail .Usage }
+    if c.auth is .Parsec && c.password.len() == 0 { fail .Usage }
+    if !no_nul(c.user) || !no_nul(c.database) || !no_nul(c.password) { fail .Usage }
+    if c.connect_ms == 0 || c.timeout_ms == 0 || c.connect_ms > 3600000 || c.timeout_ms > 86400000 { fail .Usage }
+    if c.cache_size > 256 || c.max_bytes < 1024 || c.max_bytes > 1073741824 || c.max_rows == 0 || c.max_cells == 0 { fail .Usage }
+}
+
+const NATIVE: str = "mysql_native_password"
+const PROTOCOL41: u32 = 0x200
+const SECURE_CONNECTION: u32 = 0x8000
+const PLUGIN_AUTH: u32 = 0x80000
+const CONNECT_DB: u32 = 8
+const CLIENT_SSL: u32 = 0x800
+
+struct Greeting {
+    version: str,
+    id: u32,
+    flags: u32,
+    seed: Vec<u8>,
+}
+
+fn greeting(data: [u8]) -> Greeting fails { sql.Error } {
+    let r = std.bytes.Reader.new(data)
+    if (r.u8() ?? fail sql.Error.Decode) != 10 { fail .Connection }
+    let version = take_z(mut r)?
+    let id = r.u32_le() ?? fail sql.Error.Decode
+    let seed = copy_bytes(r.take(8) ?? fail sql.Error.Decode)
+    if (r.u8() ?? fail sql.Error.Decode) != 0 { fail .Decode }
+    let low = r.u16_le() ?? fail sql.Error.Decode
+    let _ = r.skip(3) ?? fail sql.Error.Decode
+    let high = r.u16_le() ?? fail sql.Error.Decode
+    let flags = low.to_u32() | (high.to_u32() << 16)
+    let required = PROTOCOL41 | SECURE_CONNECTION | PLUGIN_AUTH
+    if (flags & required) != required { fail .Connection }
+    let size = r.u8() ?? fail sql.Error.Decode
+    if size != 21 { fail .Connection }
+    let _ = r.skip(10) ?? fail sql.Error.Decode
+    seed.push_bytes(r.take(12) ?? fail sql.Error.Decode)
+    if (r.u8() ?? fail sql.Error.Decode) != 0 { fail .Decode }
+    if take_z(mut r)? != NATIVE { fail .Connection }
+    Greeting { version, id, flags, seed }
+}
+
+fn wipe_bytes(move bytes: Vec<u8>) {
+    let owned = std.bytes.Bytes.from_vec(move bytes)
+    owned.zeroize()
+}
+
+// MariaDB native authentication. Only the challenge response goes on the wire.
+// All digest operations are supplied by Blood's standard library.
+fn native_response(password: str, seed: [u8]) -> Vec<u8> fails { sql.Error } {
+    if seed.len() != 20 { fail .Decode }
+    if password.len() == 0 { return [] }
+    let first = std.crypto.sha1(password)
+    let second = std.crypto.sha1(first)
+    let h = std.crypto.Sha1.new()
+    h.update(seed)
+    h.update(second)
+    let mask = h.finish()
+    let response = Vec.with_capacity<u8>(20)
+    for i in 0u64..20u64 { response.push(first[i] ^ mask[i]) }
+    std.mem.volatile_zero(mut first)
+    std.mem.volatile_zero(mut second)
+    std.mem.volatile_zero(mut mask)
+    response
+}
+
+fn handshake_header(c: Config, hello: Greeting, encrypted: bool) -> Vec<u8> fails { sql.Error } {
+    // CLIENT_MYSQL uses the common 4.1 metadata layout. Keep legacy EOF packets.
+    let flags = PROTOCOL41 | SECURE_CONNECTION | PLUGIN_AUTH | 1u32 | (hello.flags & 0x2004u32)
+    if c.database.len() != 0 {
+        if (hello.flags & CONNECT_DB) == 0 { fail .Connection }
+        flags = flags | CONNECT_DB
+    }
+    if encrypted {
+        if (hello.flags & CLIENT_SSL) == 0 { fail .Connection }
+        flags = flags | CLIENT_SSL
+    }
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(flags)
+    payload.push_u32_le(c.max_bytes.to_u32())
+    payload.push(45) // utf8mb4_general_ci
+    for _i in 0u64..23u64 { payload.push(0) }
+    payload
+}
+
+fn login(c: Config, hello: Greeting, encrypted: bool) -> Vec<u8> fails { sql.Error } {
+    let payload = handshake_header(c, hello, encrypted)?
+    put_z(mut payload, c.user)
+    if c.auth is .Native {
+        let proof = native_response(c.password, hello.seed)?
+        defer wipe_bytes(move proof)
+        payload.push(proof.len().to_u8())
+        payload.push_bytes(proof)
+    } else {
+        // The greeting precedes the username. Do not send a native proof
+        // while waiting for the account-specific challenge.
+        payload.push(0)
+    }
+    if c.database.len() != 0 { put_z(mut payload, c.database) }
+    put_z(mut payload, NATIVE)
+    payload
+}

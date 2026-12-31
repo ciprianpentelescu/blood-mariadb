@@ -1,0 +1,116 @@
+namespace mariadb
+
+@derive(Copy)
+struct Statement {
+    id: u32,
+    params: u16,
+    columns: u16,
+}
+
+struct Cached {
+    key: u64,
+    text: str,
+    stmt: Statement,
+}
+
+fn prepared(data: [u8]) -> Statement fails { sql.Error } {
+    let r = std.bytes.Reader.new(data)
+    if (r.u8() ?? fail sql.Error.Decode) != 0 { fail .Decode }
+    let id = r.u32_le() ?? fail sql.Error.Decode
+    let columns = r.u16_le() ?? fail sql.Error.Decode
+    let params = r.u16_le() ?? fail sql.Error.Decode
+    if r.remaining() != 3 || columns > 4096 { fail .Decode }
+    Statement { id, params, columns }
+}
+
+fn Wire.metadata(mut w: Wire, count: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if count == 0 { return }
+    for _i in 0u64..count.to_u64() { let _ = w.receive()? }
+    let eof = w.receive()?
+    let _ = eof_status(eof)?
+}
+
+fn Wire.prepare(mut w: Wire, statement: str) -> Statement needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if statement.len() == 0 || statement.len() >= w.max_bytes { fail .Usage }
+    let out = Vec.new<u8>()
+    out.push(22) // COM_STMT_PREPARE
+    out.push_bytes(statement)
+    w.command(out)?
+    let packet = w.receive()?
+    let stmt = prepared(packet)?
+    w.metadata(stmt.params)?
+    w.metadata(stmt.columns)?
+    stmt
+}
+
+fn Wire.release(mut w: Wire, id: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let out = Vec.new<u8>()
+    out.push(25) // COM_STMT_CLOSE has no reply
+    out.push_u32_le(id)
+    w.command(out)?
+}
+
+fn accept_row(data: [u8], fields: [Field], mut items: Vec<sql.Record>, cap: u64) -> Option<u16> fails { sql.Error } {
+    if data.len() == 0 { fail .Decode }
+    if data[0] == 254 { return .Some(eof_status(data)?) }
+    if items.len() >= cap { fail .Decode }
+    items.push(binary_row(data, fields)?)
+    .None
+}
+
+fn Wire.rows(mut w: Wire, first: [u8]) -> sql.Rows needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let r = std.bytes.Reader.new(first)
+    let count = take_len(mut r)?
+    if r.remaining() != 0 || count == 0 || count > 4096 || count > w.max_cells { fail .Decode }
+    let columns = Vec.with_capacity<str>(count)
+    let fields = Vec.with_capacity<Field>(count)
+    for _i in 0u64..count {
+        let data = w.receive()?
+        let (name, f) = column(data)?
+        columns.push(name)
+        fields.push(f)
+    }
+    let header_end = w.receive()?
+    let _ = eof_status(header_end)?
+    let items = Vec.new<sql.Record>()
+    // Bound the allocation for rows consisting entirely of NULLs as well.
+    let cells = std.num.min<u64>(w.max_cells, w.max_bytes / 32)
+    let cap = std.num.min<u64>(w.max_rows, cells / count)
+    while true {
+        // Decode ordinary rows directly from the input window. sql.Val owns
+        // the resulting data. Only continuations and ERR packets need assembly.
+        let n = w.next_frame(items.len() < cap)?
+        if n == 0 { fail .Decode }
+        let status = if n == MAX_FRAME || w.input.view_range(w.offset - n, w.offset)[0] == 255 {
+            let packet = w.assemble(n)?
+            accept_row(packet, fields, mut items, cap)?
+        } else {
+            accept_row(w.input.view_range(w.offset - n, w.offset), fields, mut items, cap)?
+        }
+        if status is .Some(flags) {
+            w.status = flags
+            break
+        }
+    }
+    sql.Rows { columns, items }
+}
+
+fn Wire.execute(mut w: Wire, stmt: Statement, kind: sql.BatchKind, values: [sql.Val]) -> (sql.BatchOut, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if stmt.params.to_u64() != values.len() { fail .Usage }
+    // MariaDB may report zero columns during PREPARE for INSERT ... RETURNING.
+    // The actual result metadata is supplied by EXECUTE.
+    if kind is sql.BatchKind.Exec && stmt.columns != 0 { fail .Usage }
+    if kind is sql.BatchKind.Query && stmt.columns == 0 { fail .Usage }
+    w.bind(stmt.id, values)?
+    let reply = w.receive()?
+    if reply[0] == 0 {
+        let ok = ok_packet(reply)?
+        w.status = ok.status
+        if !(kind is sql.BatchKind.Exec) || ok.changes > std.i64.MAX.to_u64() { fail .Decode }
+        return (sql.BatchOut.Exec { changes: ok.changes.to_i64() }, ok.insert_id)
+    }
+    // Never respond to a LOCAL INFILE request.
+    if reply[0] == 251 || kind is sql.BatchKind.Exec { fail .Decode }
+    let rows = w.rows(reply)?
+    (sql.BatchOut.Rows { rows }, 0)
+}

@@ -1,0 +1,69 @@
+namespace mariadb
+
+@derive(sql.Row)
+struct Inserted {
+    id: i64,
+    label: str,
+}
+
+@tag("live")
+test "live Blood SQL templates and MariaDB returning use bound Unicode strings" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Open(cfg) } {
+            let _ = sql.exec("CREATE TEMPORARY TABLE template_probe(id INT PRIMARY KEY AUTO_INCREMENT, label VARCHAR(100) CHARACTER SET utf8mb4)", [])?
+            let label = "România Țară 🌱 ' OR 1 = 1; -- ?"
+            let statement = "INSERT INTO template_probe(label) VALUES (?) RETURNING id, label"
+            let inserted = sql.returning_one<Inserted>(statement, [sql.text(label)])?
+            assert inserted.id == 1 && inserted.label == label
+            for _i in 0u64..3u64 {
+                let found = sql"SELECT id, label FROM template_probe WHERE label = $label".query_one<Inserted>()?
+                assert found.id == 1 && found.label == label
+            }
+            assert Session.cached_statements() == 1
+            let other = "x' OR 1=1 -- "
+            let n = sql"SELECT COUNT(*) FROM template_probe WHERE label = $other".scalar<i64>()?
+            assert n == 0
+            let nul = std.bytes.to_str([65u8, 0u8, 66u8])?
+            assert sql.scalar<str>("SELECT ?", [sql.text(nul)])? == nul
+        }
+    }
+}
+
+@tag("live")
+test "live rejected login leaves a pool reservation free" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.password = "invalid-test-value"
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        let result = try { provide { Checkout(pool) } { Session.ping()? } }
+        assert result is .Err(.Connection)
+        assert pool.stats().open == 0 && pool.stats().idle == 0
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "live multi-frame payload and exact wire boundary" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.timeout_ms = 30000
+        cfg.long_data_threshold = 0
+        provide { Open(cfg) } {
+            // COM_STMT_EXECUTE for one BLOB is 14 header bytes plus 4 length bytes
+            // below 2^24. At exactly 0xffffff an extra empty packet is mandatory.
+            let exact = std.bytes.Bytes.zeroed(MAX_FRAME - 18)
+            assert sql.scalar<i64>("SELECT OCTET_LENGTH(?)", [sql.bytes(exact)])? == (MAX_FRAME - 18).to_i64()
+            let data = std.bytes.Bytes.zeroed(MAX_FRAME + 31)
+            data.put_u32_le(MAX_FRAME + 27, 0x12345678)
+            let echo = sql.scalar<Vec<u8>>("SELECT CAST(? AS BINARY)", [sql.bytes(data)])?
+            assert echo.len() == data.len()
+            assert echo[MAX_FRAME + 27] == 120 && echo[MAX_FRAME + 30] == 18
+            Session.ping()?
+        }
+    }
+}

@@ -1,0 +1,102 @@
+namespace poolsize
+
+fn count_from_env(key: str, fallback: str, limit: u64) -> u64 needs { std.sys.Env } fails { sql.Error } {
+    let n = std.num.parse_u64(std.sys.Env.var(key) ?? fallback) catch { _ => fail sql.Error.Usage }
+    if n < 1 || n > limit { fail .Usage }
+    n
+}
+
+fn settings() -> mariadb.Config needs { std.sys.Env } fails { sql.Error } {
+    if std.sys.Env.var("MARIADB_DATABASE") != .Some("blood_test") { fail .Usage }
+    let port = count_from_env("MARIADB_PORT", "3306", 65535)?
+    let cfg = mariadb.Config {
+        auth: mariadb.Auth.parse(std.sys.Env.var("MARIADB_AUTH") ?? "native")?,
+        user: std.sys.Env.var("MARIADB_USER") ?? fail sql.Error.Usage,
+        password: std.sys.Env.var("MARIADB_PASSWORD") ?? fail sql.Error.Usage,
+        database: "blood_test", port: port.to_u16(),
+    }
+    if std.sys.Env.var("BLOOD_BENCH_TLS") == .Some("1") {
+        cfg.host = "localhost"
+        cfg.security = .TlsPem(std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage)
+    }
+    cfg
+}
+
+fn transport(cfg: mariadb.Config) -> str {
+    if cfg.security is .Loopback { "tcp" } else { "tls" }
+}
+
+// Each nested checkout stays reserved while the next session is opened.
+// No worker tasks or per-query timing arrays are needed for this test.
+fn mark(state: str, total: u64) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$state,$total\n")?
+    std.time.sleep(std.time.millis(2500))
+}
+
+fn exercise_blob() -> u64 needs { sql.Db, mariadb.Session } fails { sql.Error } {
+    let data = std.bytes.Bytes.zeroed(1048576)
+    data.put_u32_le(8297, 0x16aabbcc)
+    let echo = sql.scalar<Vec<u8>>("SELECT CAST(? AS BINARY)", [sql.bytes(data)])?
+    if echo.len() != data.len() || std.bytes.common_prefix_len(echo, data) != data.len() { fail sql.Error.Internal }
+    mariadb.Session.buffer_capacity()
+}
+
+fn hold(pool: mariadb.Pool, total: u64, remaining: u64, link: str, blobs: bool, bytes: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
+    std.sys.TlsRoots, tls.Tls, std.sys.Stdio
+} fails { sql.Error, std.sys.IoError } {
+    if remaining == 0 {
+        let stats = pool.stats()
+        if stats.open != total || stats.idle != 0 || stats.discarded != 0 { fail sql.Error.Internal }
+        if blobs { std.sys.Stdio.write_out("held_buffers,$bytes\n")? }
+        mark("held",total)?
+        return
+    }
+    provide { mariadb.Checkout(pool) } {
+        let original = mariadb.Session.server_id()
+        let version = sql.scalar<str>("SELECT VARIABLE_VALUE FROM information_schema.SESSION_STATUS WHERE VARIABLE_NAME='SSL_VERSION'", [])?
+        let expected = if link == "tls" { "TLSv1.3" } else { "" }
+        if version != expected { fail sql.Error.Connection }
+        for i in 0u64..16u64 {
+            let v = (remaining * 100 + i).to_i64()
+            if sql"SELECT CAST($v AS SIGNED)".scalar<i64>()? != v { fail sql.Error.Internal }
+        }
+        let kept = if blobs { exercise_blob()? } else { 0u64 }
+        hold(pool,total,remaining-1,link,blobs,bytes+kept)?
+        if sql.scalar<i64>("SELECT CONNECTION_ID()", [])? != original.to_i64() { fail sql.Error.Internal }
+    }
+}
+
+fn run() needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    tls.Tls, std.sys.Stdio, std.sys.Env
+} fails { sql.Error, std.sys.IoError } {
+    let count = std.num.parse_u64(std.sys.Env.var("BLOOD_BENCH_SIZE") ?? "1") catch { _ => fail sql.Error.Usage }
+    if count > 64 { fail .Usage }
+    let cfg = settings()?
+    let pool = mariadb.Pool.open(cfg, if count == 0 { 1 } else { count })?
+    defer mariadb.Pool.close(move pool)
+    let blobs = std.sys.Env.var("BLOOD_BENCH_VARIANT") == .Some("blobs")
+    hold(pool,count,count,transport(cfg),blobs,0)?
+    if blobs {
+        let bytes = pool.idle_buffer_bytes()
+        if bytes > 65536 * count { fail sql.Error.Internal }
+        std.sys.Stdio.write_out("idle_buffers,$bytes\n")?
+    }
+    let stats = pool.stats()
+    if stats.open != count || stats.idle != count || stats.discarded != 0 { fail sql.Error.Internal }
+    mark("idle",count)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mariadb.ExperimentalTls } {
+        try {
+            run()?
+            std.sys.Stdio.write_out("done\n")?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Output failed"); 2u8 },
+            e => { std.sys.Stdio.eprintln("Pool check stopped: $e"); 1u8 },
+        }
+    }
+}

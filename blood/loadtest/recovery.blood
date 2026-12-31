@@ -1,0 +1,62 @@
+namespace loadtest
+
+// The isolated server for this scenario must have wait_timeout=2 seconds.
+// An idle socket must be dropped and replaced before checkout returns.
+fn recovery(cfg: mariadb.Config, rounds: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
+    std.sys.TlsRoots, tls.Tls, std.sys.Stdio
+} fails { sql.Error, std.sys.IoError } {
+    let pool = mariadb.Pool.open(cfg, 1)?
+    defer mariadb.Pool.close(move pool)
+    let last = provide { mariadb.Checkout(pool) } {
+        if sql.scalar<i64>("SELECT CAST(@@wait_timeout AS SIGNED)", [])? != 2 { fail sql.Error.Usage }
+        mariadb.Session.server_id()
+    }
+    for i in 1u64..(rounds + 1) {
+        std.time.sleep(std.time.millis(2500))
+        let start = std.perf.now_ns()
+        let current = provide { mariadb.Checkout(pool) } {
+            if sql.scalar<i64>("SELECT 42", [])? != 42 { fail sql.Error.Internal }
+            mariadb.Session.server_id()
+        }
+        let elapsed = std.perf.now_ns() - start
+        let stats = pool.stats()
+        if current == last || stats.idle != 1 || stats.open != 1 || stats.discarded != i { fail sql.Error.Internal }
+        last = current
+        let samples = Vec.new<u64>()
+        samples.push(elapsed)
+        report(Run {
+            name: "stale_recovery", link: transport(cfg), round: i, idle: stats.idle, discarded: stats.discarded,
+        }, elapsed, move samples)?
+    }
+}
+
+fn force_timeout(cfg: mariadb.Config, rounds: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
+    std.sys.TlsRoots, tls.Tls, std.sys.Stdio
+} fails { sql.Error, std.sys.IoError } {
+    let fast = cfg.clone()
+    fast.timeout_ms = 80
+    let pool = mariadb.Pool.open(fast, 1)?
+    defer mariadb.Pool.close(move pool)
+    for i in 1u64..(rounds + 1) {
+        let last = provide { mariadb.Checkout(pool) } {
+            if !((try sql.scalar<i64>("SELECT SLEEP(0.25)", [])) is .Err(.Timeout)) { fail sql.Error.Internal }
+            if !((try mariadb.Session.ping()) is .Err(.Connection)) { fail sql.Error.Internal }
+            mariadb.Session.server_id()
+        }
+        let start = std.perf.now_ns()
+        let current = provide { mariadb.Checkout(pool) } {
+            if sql.scalar<i64>("SELECT 42", [])? != 42 { fail sql.Error.Internal }
+            mariadb.Session.server_id()
+        }
+        let elapsed = std.perf.now_ns() - start
+        let stats = pool.stats()
+        if current == last || stats.idle != 1 || stats.open != 1 || stats.discarded != i { fail sql.Error.Internal }
+        let samples = Vec.new<u64>()
+        samples.push(elapsed)
+        report(Run {
+            name: "timeout_recovery", link: transport(cfg), round: i, idle: stats.idle, discarded: stats.discarded,
+        }, elapsed, move samples)?
+    }
+}

@@ -1,0 +1,80 @@
+namespace mariadb
+
+@tag("live")
+test "live pool resets session state and preserves the physical connection" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        assert pool.stats().open == 0
+        let first = provide { Checkout(pool) } {
+            let _ = sql.exec("SET @pool_probe = 71", [])?
+            let _ = sql.exec("CREATE TEMPORARY TABLE pool_scratch(id INT)", [])?
+            assert sql.scalar<i64>("SELECT @pool_probe", [])? == 71
+            let attempt = try {
+                provide { Checkout(pool) } { Session.ping()? }
+            }
+            assert attempt is .Err(.Busy)
+            let _ = sql.Db.run(.Auto, .Query, "SELECT DATABASE()", [], 12)?
+            assert Session.cached_statements() == 1
+            let _ = sql.exec("USE information_schema", [])?
+            assert Session.cached_statements() == 0
+            Session.server_id()
+        }
+        assert pool.stats().open == 1 && pool.stats().idle == 1
+        provide { Checkout(pool) } {
+            assert Session.server_id() == first
+            assert sql.scalar<str>("SELECT DATABASE()", [])? == cfg.database
+            assert sql.scalar<i64>("SELECT @pool_probe IS NULL", [])? == 1
+            let _ = sql.exec("CREATE TEMPORARY TABLE pool_scratch(id INT)", [])?
+            assert Session.cached_statements() == 0
+        }
+        assert pool.stats().discarded == 0 && pool.stats().idle == 1
+    }
+}
+
+@tag("live")
+test "live pool drops unfinished transactions and enforces capacity" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        let pool = Pool.open(cfg, 2)?
+        defer Pool.close(move pool)
+        provide { Checkout(pool) } {
+            let id = Session.server_id()
+            let _ = sql.Db.begin(.Deferred)?
+            provide { Checkout(pool) } {
+                assert Session.server_id() != id
+                assert pool.stats().open == 2 && pool.stats().idle == 0
+            }
+        }
+        assert pool.stats().discarded == 1
+        assert pool.stats().open == 1 && pool.stats().idle == 1
+    }
+}
+
+fn on_worker(pool: Pool, value: i64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { Checkout(pool) } {
+        let _ = sql.exec("SET @local_value = ?", [sql.int(value)])?
+        sql.scalar<i64>("SELECT CAST(@local_value AS SIGNED)", [])?
+    }
+}
+
+@tag("live")
+test "live shared pool supports concurrent workers" {
+    provide { std.sys.Host, Local, std.tasks.PoolTasks } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        let pool = Pool.open(cfg, 2)?
+        defer Pool.close(move pool)
+        for i in 1u64..5u64 {
+            let a = i.to_i64()
+            let b = a + 10
+            let (left, right) = all { on_worker(pool, a)?, on_worker(pool, b)? }
+            assert left == a && right == b
+        }
+        let stats = pool.stats()
+        assert stats.idle == stats.open && stats.open <= 2 && stats.discarded == 0
+    }
+}

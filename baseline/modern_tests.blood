@@ -1,0 +1,117 @@
+namespace mariadb
+
+test "authentication selection is strict and does not send native credentials for modern accounts" {
+    assert Auth.parse("native")? == .Native && Auth.parse(NATIVE)? == .Native
+    assert Auth.parse("ed25519")? == .Ed25519 && Auth.parse("parsec")? == .Parsec
+    assert (try Auth.parse("")) is .Err(.Usage)
+    assert (try Auth.parse("unknown")) is .Err(.Usage)
+    let cfg = Config { user: "probe", password: "example", auth: .Ed25519 }
+    assert (try validate(cfg)) is .Err(.Usage)
+    cfg.password = "0123456789abcdef0123456789ABCDEF"
+    validate(cfg)?
+    let hello = greeting(fixture())?
+    for method in [Auth.Ed25519, Auth.Parsec] {
+        cfg.auth = method
+        let packet = login(cfg, hello, false)?
+        assert packet[38] == 0 && packet.len() == 40 + NATIVE.len()
+    }
+    cfg.password = ""
+    assert (try validate(cfg)) is .Err(.Usage)
+    let change = Vec.new<u8>()
+    change.push(254)
+    put_z(mut change, "client_ed25519")
+    change.push_bytes("0123456789abcdef0123456789ABCDEF")
+    assert challenge(.Ed25519, change)?.len() == 32
+    assert (try challenge(.Native, change)) is .Err(.Connection)
+    assert (try challenge(.Parsec, change)) is .Err(.Connection)
+    assert (try challenge(.Ed25519, change[..(change.len() - 1)])) is .Err(.Decode)
+    change.push(0)
+    assert (try challenge(.Ed25519, change)) is .Err(.Decode)
+    assert (try ed_response("short", [])) is .Err(.Decode)
+    assert (try ed_response("short", [0u8; 32])) is .Err(.Usage)
+}
+
+test "PARSEC checks salt format and bounds derivation work before shifting" {
+    let ext = Vec.new<u8>()
+    ext.push(1)
+    ext.push(80)
+    ext.push(8)
+    ext.push_bytes("0123456789abcdefgh")
+    let (rounds, salt) = parsec_salt(ext)?
+    assert rounds == 262144 && std.bytes.to_str(salt)? == "0123456789abcdefgh"
+    for i in 0u64..ext.len() { assert (try parsec_salt(ext[..i])).is_err() }
+    ext[2] = 9
+    assert (try parsec_salt(ext)) is .Err(.Connection)
+    ext[2] = 255
+    assert (try parsec_salt(ext[1..])) is .Err(.Connection)
+    ext[1] = 88
+    assert (try parsec_salt(ext[1..])) is .Err(.Decode)
+    assert (try parsec_response("pw", [], [], [])) is .Err(.Decode)
+}
+
+@timeout(ms: 60000)
+test "PARSEC response agrees with an independent PBKDF2 and Ed25519 test vector" {
+    let ext = Vec.new<u8>()
+    ext.push(80)
+    ext.push(0)
+    ext.push_bytes("0123456789abcdefgh")
+    let server = "0123456789abcdef0123456789ABCDEF"
+    let client = "12345678901234567890123456789012"
+    let data = parsec_response("portable-test-only-v030", server, client, ext)?
+    assert data.len() == 96 && std.bytes.to_str(data[..32])? == client
+    assert std.enc.hex_str(data[32..]) == "1ff67bba7a51df929e78773ec5a690e61900802b5bfe07112fbbc9311879a936d81b52c327ad39e9bc792ac136940df4d3c4af4b6bcf862f647460fd82aebd00"
+}
+
+fn check_modern_login(mut cfg: Config, other: Auth) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { Open(cfg) } {
+        Session.ping()?
+        assert sql.scalar<i64>("SELECT 42", [])? == 42
+    }
+    cfg.password = "invalid-000000000000000000000000"
+    let bad = try { provide { Open(cfg) } { Session.ping()? } }
+    assert bad is .Err(.Connection)
+    cfg.auth = other
+    let wrong = try { provide { Open(cfg) } { Session.ping()? } }
+    assert wrong is .Err(.Connection)
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live Ed25519 account accepts signed proof and refuses an invalid password" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        if std.sys.Env.var("BLOOD_MARIA_ED_PASSWORD") is .None { return }
+        cfg.user = "blood_ed"
+        cfg.password = std.sys.Env.var("BLOOD_MARIA_ED_PASSWORD") ?? fail sql.Error.Usage
+        cfg.auth = .Ed25519
+        check_modern_login(mut cfg, .Parsec)?
+    }
+}
+
+@tag("live")
+@tag("parsec")
+@timeout(ms: 30000)
+test "live PARSEC login validates password and rejects mismatched plugin" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        if std.sys.Env.var("BLOOD_MARIA_PARSEC_PASSWORD") is .None { return }
+        let cfg = test_config()?
+        cfg.user = "blood_parsec"
+        cfg.password = std.sys.Env.var("BLOOD_MARIA_PARSEC_PASSWORD") ?? fail sql.Error.Usage
+        cfg.auth = .Parsec
+        check_modern_login(mut cfg, .Ed25519)?
+    }
+}
+
+@tag("live")
+test "live configured modern mode refuses a native account" {
+    provide { std.sys.Host, Local } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.auth = .Parsec
+        cfg.password = "0123456789abcdef0123456789ABCDEF"
+        let denied = try { provide { Open(cfg) } { Session.ping()? } }
+        assert denied is .Err(.Connection)
+    }
+}

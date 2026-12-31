@@ -1,0 +1,69 @@
+namespace mariadb
+
+// MariaDB 10.11 through 12.1 greet with mysql_native_password, then
+// request the account plugin after learning the username.
+fn challenge(auth: Auth, data: [u8]) -> Vec<u8> fails { sql.Error } {
+    let r = std.bytes.Reader.new(data)
+    if (r.u8() ?? fail sql.Error.Decode) != 254 { fail .Connection }
+    let plugin = take_z(mut r)?
+    let expected = match auth {
+        .Native => NATIVE,
+        .Ed25519 => "client_ed25519",
+        .Parsec => "parsec",
+    }
+    if plugin != expected { fail .Connection }
+    let n = if auth is .Native { 20u64 } else { 32u64 }
+    if r.remaining() != n {
+        if !(auth is .Native) || r.remaining() != 21 || data[data.len() - 1] != 0 { fail .Decode }
+    }
+    copy_bytes(r.take(n) ?? fail sql.Error.Decode)
+}
+
+// 18-byte binary salt and one byte each for algorithm and iteration factor.
+// Some server versions include a leading AuthMoreData marker. Bound the
+// requested KDF work before shifting, and never reduce an accepted work factor.
+fn parsec_salt(data: [u8]) -> (u32, Vec<u8>) fails { sql.Error } {
+    let skip = if data.len() == 21 && data[0] == 1 { 1u64 } else { 0u64 }
+    if data.len() != skip + 20 || data[skip] != 80 { fail .Decode }
+    let factor = data[skip + 1]
+    if factor > 8 { fail .Connection }
+    (1024u32 << factor, copy_bytes(data[(skip + 2)..]))
+}
+
+fn ed_response(password: str, nonce: [u8]) -> Vec<u8> fails { sql.Error } {
+    if nonce.len() != 32 { fail .Decode }
+    if password.len() != 32 { fail .Usage }
+    let signature = std.crypto.ed25519_sign_slice(password, nonce)
+    defer std.mem.volatile_zero(mut signature)
+    copy_bytes(signature)
+}
+
+fn parsec_response(password: str, server: [u8], client: [u8], ext: [u8]) -> Vec<u8> fails { sql.Error } {
+    if server.len() != 32 || client.len() != 32 { fail .Decode }
+    let (rounds, salt) = parsec_salt(ext)?
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    std.crypto.pbkdf2_hmac_sha512_into(password, salt, rounds, mut key) catch { _ => fail sql.Error.Connection }
+    let message = Vec.with_capacity<u8>(64)
+    message.push_bytes(server)
+    message.push_bytes(client)
+    let signature = std.crypto.ed25519_sign_slice(key, message)
+    defer std.mem.volatile_zero(mut signature)
+    let response = Vec.with_capacity<u8>(96)
+    response.push_bytes(client)
+    response.push_bytes(signature)
+    response
+}
+
+fn Wire.auth_proof(mut w: Wire, c: Config, data: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let seed = challenge(c.auth, data)?
+    if w.input.len() != w.offset { fail .Decode }
+    if c.auth is .Native { return native_response(c.password, seed)? }
+    if c.auth is .Ed25519 { return ed_response(c.password, seed)? }
+    w.send([])?
+    let ext = w.receive()?
+    if w.input.len() != w.offset { fail .Decode }
+    let _ = remaining(w.until)?
+    let client = std.sys.Random.bytes(32) catch { _ => fail sql.Error.Connection }
+    parsec_response(c.password, seed, client, ext)?
+}

@@ -1,0 +1,78 @@
+namespace loadtest
+
+fn count_from_env(key: str, fallback: str, limit: u64) -> u64 needs { std.sys.Env } fails { sql.Error } {
+    let n = std.num.parse_u64(std.sys.Env.var(key) ?? fallback) catch { _ => fail sql.Error.Usage }
+    if n < 1 || n > limit { fail .Usage }
+    n
+}
+
+fn settings() -> mariadb.Config needs { std.sys.Env } fails { sql.Error } {
+    if std.sys.Env.var("MARIADB_DATABASE") != .Some("blood_test") { fail .Usage }
+    let port = count_from_env("MARIADB_PORT", "3306", 65535)?
+    let cfg = mariadb.Config {
+        auth: mariadb.Auth.parse(std.sys.Env.var("MARIADB_AUTH") ?? "native")?,
+        user: std.sys.Env.var("MARIADB_USER") ?? fail sql.Error.Usage,
+        password: std.sys.Env.var("MARIADB_PASSWORD") ?? fail sql.Error.Usage,
+        database: "blood_test", port: port.to_u16(),
+    }
+    if std.sys.Env.var("BLOOD_BENCH_TLS") == .Some("1") {
+        cfg.host = "localhost"
+        cfg.security = .TlsPem(std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage)
+    }
+    cfg
+}
+
+fn transport(cfg: mariadb.Config) -> str {
+    if cfg.security is .Loopback { "tcp" } else { "tls" }
+}
+
+fn describe(cfg: mariadb.Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { mariadb.Open(cfg) } {
+        let version = mariadb.Session.server_version()
+        let tls_version = sql.scalar<str>("SELECT VARIABLE_VALUE FROM information_schema.SESSION_STATUS WHERE VARIABLE_NAME='SSL_VERSION'", [])?
+        if cfg.security is .Loopback {
+            if tls_version != "" { fail sql.Error.Internal }
+        } else if tls_version != "TLSv1.3" { fail sql.Error.Connection }
+        if version.len() == 0 { fail sql.Error.Internal }
+    }
+}
+
+fn run() needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    tls.Tls, std.tasks.Tasks, std.sys.Stdio, std.sys.Env
+} fails { sql.Error, std.sys.IoError } {
+    let cfg = settings()?
+    let n = if cfg.security is .Loopback { 1000u64 } else { 300u64 }
+    describe(cfg)?
+    std.sys.Stdio.write_out("sample,status,connection_id,elapsed_ns\n")?
+    for i in 1u64..(n+1) {
+        let start = std.perf.now_ns()
+        let attempt = try {
+            provide { mariadb.Open(cfg) } {
+                mariadb.Session.server_id()
+            }
+        }
+        let ns = std.perf.now_ns() - start
+        match attempt {
+            .Ok(id) => {
+                if id == 0 { fail sql.Error.Internal }
+                std.sys.Stdio.write_out("$i,ok,$id,$ns\n")?
+            },
+            .Err(.Timeout) => std.sys.Stdio.write_out("$i,timeout,0,$ns\n")?,
+            .Err(.Connection) => std.sys.Stdio.write_out("$i,connection,0,$ns\n")?,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mariadb.ExperimentalTls, std.tasks.PoolTasks } {
+        try {
+            run()?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("CSV output failed"); 2u8 },
+            e => { std.sys.Stdio.eprintln("Load check stopped: $e"); 1u8 },
+        }
+    }
+}

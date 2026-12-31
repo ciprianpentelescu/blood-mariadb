@@ -1,0 +1,5 @@
+id,n,median,p95,max
+tcp-stale_recovery,10,2.1642,2.6775,2.6775
+tcp-timeout_recovery,10,1.89115,2.0646,2.0646
+tls-stale_recovery,10,4.95045,5.9531,5.9531
+tls-timeout_recovery,10,4.81625,5.5521,5.5521
