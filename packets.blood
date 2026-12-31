@@ -1,0 +1,275 @@
+namespace mariadb
+
+const MAX_FRAME: u64 = 0xffffff
+
+/// Server diagnostic without SQL, argument values or error text.
+@derive(Eq, Show)
+pub struct ServerError {
+    pub code: u16,
+    pub state: str,
+}
+
+fn server_error(data: [u8]) -> ServerError fails { sql.Error } {
+    let r = std.bytes.Reader.new(data)
+    if (r.u8() ?? fail sql.Error.Decode) != 255 { fail .Decode }
+    let code = r.u16_le() ?? fail sql.Error.Decode
+    let state = if data.len() >= 4 && data[3] == 35 {
+        if data.len() < 9 { fail .Decode }
+        std.bytes.to_str(data[4..9]) catch { _ => fail sql.Error.Decode }
+    } else { "" }
+    ServerError { code, state }
+}
+
+fn classify(code: u16) -> sql.Error {
+    match code {
+        1022 | 1062 | 1169 | 1586 => .UniqueViolation,
+        1216 | 1217 | 1451 | 1452 => .ForeignKeyViolation,
+        1048 | 1264 | 1364 | 1406 | 4025 => .Constraint,
+        1064 | 1149 => .Syntax { at: 0 },
+        1040 | 1203 | 1213 => .Busy,
+        1205 | 1969 | 3024 => .Timeout,
+        1044 | 1045 | 1049 | 1152 | 1153 | 1158 | 1159 | 1160 | 1161 => .Connection,
+        1054 | 1146 => .NotFound,
+        1792 => .Transaction,
+        1290 | 1295 | 1836 => .Usage,
+        _ => .Internal,
+    }
+}
+
+fn frame_header(n: u64, seq: u8) -> [u8; 4] {
+    [n.to_u8(), (n >> 8).to_u8(), (n >> 16).to_u8(), seq]
+}
+
+fn frame_size(header: [u8], seq: u8, budget: u64) -> u64 fails { sql.Error } {
+    if header.len() != 4 || header[3] != seq { fail .Decode }
+    let n = header[0].to_u64() | (header[1].to_u64() << 8) | (header[2].to_u64() << 16)
+    if n > budget { fail .Decode }
+    n
+}
+
+linear struct Wire {
+    socket: Socket,
+    input: std.bytes.Bytes,
+    offset: u64,
+    seq: u8,
+    until: u64,
+    max_bytes: u64,
+    max_rows: u64,
+    max_cells: u64,
+    retain_bytes: u64,
+    long_data_threshold: u64,
+    budget: u64,
+    last_error: Option<ServerError>,
+    execution_uncertain: bool,
+    status: u16,
+}
+
+fn Wire.close(move wire: Wire) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Wire { socket, .. } = move wire
+    socket.close()
+}
+
+fn Wire.send(mut w: Wire, packet: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if packet.len() > w.max_bytes { fail .Usage }
+    let pos = 0u64
+    while true {
+        let n = std.num.min<u64>(MAX_FRAME, packet.len() - pos)
+        let header = frame_header(n, w.seq)
+        write_frame(mut w.socket.channel, mut w.socket.readiness, header, packet[pos..(pos + n)], w.until)?
+        w.seq = w.seq.wrapping_add(1)
+        pos = pos + n
+        // An exact multiple of 0xffffff ends in a zero-length frame.
+        if n < MAX_FRAME { return }
+    }
+}
+
+fn Wire.trim_input(mut w: Wire, limit: u64) {
+    // Outstanding bytes must remain visible to the command boundary check.
+    if w.offset == w.input.len() && w.input.cap() > limit {
+        w.input = std.bytes.Bytes.new()
+        w.offset = 0
+    }
+}
+
+fn Wire.finish_input(mut w: Wire) {
+    w.trim_input(w.retain_bytes)
+}
+
+fn Wire.begin_command(mut w: Wire) fails { sql.Error } {
+    if w.offset != w.input.len() { fail .Decode }
+    w.seq = 0
+    w.budget = w.max_bytes
+}
+
+fn Wire.command(mut w: Wire, packet: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    w.begin_command()?
+    w.send(packet)?
+}
+
+fn Wire.ensure(mut w: Wire, size: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if w.input.len() - w.offset >= size { return }
+    w.input.consume(w.offset)
+    w.offset = 0
+    // A row just over a power of two would double the buffer once more.
+    // Allocate its declared size plus one read of headroom, bounded by the
+    // retention policy and 2 MiB. Larger packets still grow as bytes arrive.
+    let ceiling = std.num.min<u64>(w.retain_bytes, 2097152)
+    if size >= 262144 && size <= ceiling && w.input.cap() < size {
+        let next = std.bytes.Bytes.with_capacity(std.num.min<u64>(size + 65536, ceiling))
+        next.push_bytes(w.input.view_of())
+        w.input = move next
+    }
+    let scratch = std.bytes.Bytes.new()
+    while w.input.len() < size {
+        let cap = if w.input.cap() >= size { w.input.cap() } else { w.max_bytes }
+        let limit = std.num.min<u64>(65536, cap - w.input.len())
+        read_more(mut w.socket.channel, mut w.socket.readiness, mut w.input, mut scratch, limit, w.until)?
+    }
+}
+
+// The returned frame occupies [offset - n, offset) until the next read.
+fn Wire.next_frame(mut w: Wire, allow_row: bool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let _ = remaining(w.until)?
+    w.ensure(4)?
+    let n = frame_size(w.input.view_range(w.offset, w.offset + 4), w.seq, w.budget)?
+    w.offset = w.offset + 4
+    w.seq = w.seq.wrapping_add(1)
+    w.budget = w.budget - n
+    if !allow_row && n != 0 {
+        // At the row or cell limit only EOF or an error is legal. Inspect
+        // the first byte before reserving space for another large row.
+        w.ensure(1)?
+        let tag = w.input.view_range(w.offset, w.offset + 1)[0]
+        if tag != 255 && !(tag == 254 && n == 5) { fail .Decode }
+    }
+    w.ensure(n)?
+    w.offset = w.offset + n
+    n
+}
+
+fn Wire.receive(mut w: Wire) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let first = w.next_frame(true)?
+    w.assemble(first)?
+}
+
+fn Wire.assemble(mut w: Wire, first: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let packet = Vec.with_capacity<u8>(first)
+    let n = first
+    while true {
+        packet.push_bytes(w.input.view_range(w.offset - n, w.offset))
+        if n < MAX_FRAME { break }
+        n = w.next_frame(true)?
+    }
+    if packet.len() == 0 { fail .Decode }
+    if packet[0] == 255 {
+        let err = server_error(packet)?
+        let kind = classify(err.code)
+        w.last_error = .Some(err)
+        fail kind
+    }
+    packet
+}
+
+@derive(Copy)
+struct OkPacket {
+    changes: u64,
+    insert_id: u64,
+    status: u16,
+}
+
+fn ok_packet(data: [u8]) -> OkPacket fails { sql.Error } {
+    let r = std.bytes.Reader.new(data)
+    if (r.u8() ?? fail sql.Error.Decode) != 0 { fail .Decode }
+    let changes = take_len(mut r)?
+    let insert_id = take_len(mut r)?
+    let status = r.u16_le() ?? fail sql.Error.Decode
+    let _ = r.u16_le() ?? fail sql.Error.Decode
+    // Multiple results were never negotiated.
+    if (status & 8) != 0 { fail .Decode }
+    OkPacket { changes, insert_id, status }
+}
+
+fn eof_status(data: [u8]) -> u16 fails { sql.Error } {
+    if data.len() != 5 || data[0] != 254 { fail .Decode }
+    let status = data[3].to_u16() | (data[4].to_u16() << 8)
+    if (status & 8) != 0 { fail .Decode }
+    status
+}
+
+fn Wire.send_query(mut w: Wire, statement: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if statement.len() >= w.max_bytes { fail .Usage }
+    let packet = Vec.new<u8>()
+    packet.push(3) // COM_QUERY
+    packet.push_bytes(statement)
+    w.send(packet)?
+}
+
+fn Wire.simple(mut w: Wire, statement: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    w.begin_command()?
+    w.send_query(statement)?
+    let data = w.receive()?
+    w.status = ok_packet(data)?.status
+}
+
+fn Wire.authenticate(mut w: Wire, c: Config) -> Greeting needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let initial = w.receive()?
+    let hello = greeting(initial)?
+    let encrypted = !(c.security is .Loopback)
+    if encrypted {
+        if w.offset != w.input.len() { fail .Decode }
+        let header = handshake_header(c, hello, true)?
+        w.send(header)?
+        upgrade(mut w.socket, c, w.until)?
+    }
+    let message = login(c, hello, encrypted)?
+    defer wipe_bytes(move message)
+    w.send(message)?
+    let reply = w.receive()?
+    if reply[0] == 254 {
+        let response = w.auth_proof(c, reply)?
+        defer wipe_bytes(move response)
+        w.send(response)?
+        reply = w.receive()?
+    } else if !(c.auth is .Native) {
+        // An early OK is not proof of the requested modern plugin.
+        fail .Connection
+    }
+    if reply[0] != 0 { fail .Connection }
+    w.status = ok_packet(reply)?.status
+    w.initialize(c.statement_ms)?
+    hello
+}
+
+// Apply the same defaults after login and every COM_RESET_CONNECTION.
+fn Wire.initialize(mut w: Wire, statement_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if (w.status & 1) != 0 { fail .Transaction }
+    w.simple("SET NAMES utf8mb4")?
+    if (w.status & 1) != 0 { fail .Transaction }
+    if (w.status & 2) == 0 { w.simple("SET autocommit=1")? }
+    if statement_ms != 0 { w.simple(statement_limit(statement_ms))? }
+    if (w.status & 3) != 2 || w.offset != w.input.len() { fail .Connection }
+}
+
+// An exact decimal literal avoids locale and div_precision_increment.
+// A tighter limit already set by MariaDB must never be relaxed.
+fn statement_limit(ms: u64) -> str {
+    let seconds = "${ms / 1000}.${(ms / 100) % 10}${(ms / 10) % 10}${ms % 10}"
+    "SET SESSION max_statement_time=IF(@@SESSION.max_statement_time=0,$seconds,LEAST(@@SESSION.max_statement_time,$seconds))"
+}
+
+fn open_wire(c: Config, by: u64) -> (Wire, Greeting) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    validate(c)?
+    let until = std.num.min<u64>(deadline(c.connect_ms), by)
+    let socket = connect_socket(c, until)?
+    let w = Wire {
+        socket: move socket, input: std.bytes.Bytes.new(), offset: 0, seq: 0, until,
+        max_bytes: c.max_bytes, max_rows: c.max_rows, max_cells: c.max_cells,
+        retain_bytes: std.num.min<u64>(c.retain_bytes, c.max_bytes),
+        long_data_threshold: c.long_data_threshold,
+        budget: std.num.min<u64>(c.max_bytes, 16384), last_error: .None, execution_uncertain: false, status: 0,
+    }
+    errdefer Wire.close(move w)
+    let hello = w.authenticate(c)?
+    w.finish_input()
+    (move w, hello)
+}

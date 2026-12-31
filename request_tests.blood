@@ -1,0 +1,120 @@
+namespace mariadb
+
+// Executable application example. The two table names are constants in an
+// application. Only this test adds a trusted numeric connection ID to them.
+// Client data is always bound, and the request key is stable across attempts.
+priv fn apply_request(receipts: str, totals: str, key: str, target: i64, units: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if key.len() == 0 || key.len() > 64 || units <= 0 { fail sql.Error.Usage }
+    let add = try sql.exec("INSERT INTO $receipts (request_id, target_id, units) VALUES (?,?,?)",
+        [sql.text(key), sql.int(target), sql.int(units)])
+    if add is .Err(.UniqueViolation) {
+        // This table has exactly one unique constraint. A locking read
+        // checks the committed payload, not a possibly older snapshot.
+        let same = sql.scalar<i64>(
+            "SELECT (target_id=? AND units=?) FROM $receipts WHERE request_id=? FOR UPDATE",
+            [sql.int(target), sql.int(units), sql.text(key)],
+        )?
+        if same != 1 { fail sql.Error.Constraint }
+        return false
+    }
+    if add? != 1 { fail sql.Error.Internal }
+    if sql.exec("UPDATE $totals SET quantity=quantity+? WHERE id=?", [sql.int(units), sql.int(target)])? != 1 {
+        fail sql.Error.NotFound
+    }
+    true
+}
+
+priv fn request_once(pool: Pool, receipts: str, totals: str, key: str, target: i64, units: i64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls
+} fails { sql.Error } {
+    provide { Checkout(pool) } {
+        sql.tx(|mut tx: sql.Tx| -> bool {
+            let id = tx.id()
+            provide { sql.InTx(id) } {
+                apply_request(receipts, totals, key, target, units)?
+            }
+        })?
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live request key reconciles a lost commit reply and rejects changed payloads" {
+    provide { std.sys.Host, Local, std.tasks.PoolTasks } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open_with(cfg, 2, PoolOptions { acquire_ms: 3000 })?
+        defer Pool.close(move pool)
+        provide { Open(cfg) } {
+            let uid = Session.server_id()
+            let receipts = "blood_receipts_$uid"
+            let totals = "blood_totals_$uid"
+            let _ = sql.exec("CREATE TABLE $receipts (request_id VARBINARY(64) PRIMARY KEY, target_id BIGINT NOT NULL, units BIGINT NOT NULL) ENGINE=InnoDB", [])?
+            defer { let _ = (try sql.exec("DROP TABLE $receipts", [])).ok() }
+            let _ = sql.exec("CREATE TABLE $totals (id BIGINT PRIMARY KEY, quantity BIGINT NOT NULL) ENGINE=InnoDB", [])?
+            defer { let _ = (try sql.exec("DROP TABLE $totals", [])).ok() }
+            let _ = sql.exec("INSERT INTO $totals VALUES (1,0)", [])?
+
+            // First attempt on a separate connection. Drop the real reply to
+            // COMMIT, after the database has applied both changes.
+            let c = connect(cfg)?
+            defer Conn.close(move c)
+            let tx = c.begin(.Deferred)?
+            let _ = c.run(.In(tx), .Exec, "INSERT INTO $receipts VALUES (?,?,?)",
+                [sql.text("job-1"), sql.int(1), sql.int(7)], 0)?
+            let _ = c.run(.In(tx), .Exec, "UPDATE $totals SET quantity=quantity+? WHERE id=?",
+                [sql.int(7), sql.int(1)], 0)?
+            let lost = provide { InterruptedIo(.Receive) } { try c.commit(tx) }
+            assert lost is .Err(.Connection) && c.commit_uncertain() && c.is_broken()
+
+            // The application explicitly reconciles on a fresh connection.
+            assert !request_once(pool, receipts, totals, "job-1", 1, 7)?
+            assert (try request_once(pool, receipts, totals, "job-1", 1, 9)) is .Err(.Constraint)
+            assert (try request_once(pool, receipts, totals, "job-1", 2, 7)) is .Err(.Constraint)
+            assert sql.scalar<i64>("SELECT quantity FROM $totals WHERE id=1", [])? == 7
+
+            // A failed update rolls back the receipt too.
+            assert (try request_once(pool, receipts, totals, "job-2", 2, 3)) is .Err(.NotFound)
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM $receipts", [])? == 1
+            let _ = sql.exec("INSERT INTO $totals VALUES (2,0)", [])?
+            let (a,b) = all {
+                request_once(pool, receipts, totals, "job-2", 2, 3)?,
+                request_once(pool, receipts, totals, "job-2", 2, 3)?
+            }
+            assert a != b
+            assert sql.scalar<i64>("SELECT quantity FROM $totals WHERE id=2", [])? == 3
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM $receipts", [])? == 2
+            assert pool.stats().discarded == 0
+        }
+    }
+}
+
+priv fn slow_lease(pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    provide { Checkout(pool) } {
+        let _ = sql.scalar<i64>("SELECT SLEEP(1.5)", [])?
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live request cancellation interrupts a slow read and returns no unclean connection" {
+    provide { std.sys.Host, Local, std.tasks.PoolTasks } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open(cfg, 1)?
+        defer Pool.close(move pool)
+        let first = provide { Checkout(pool) } { Session.server_id() }
+        let start = std.sys.Clock.now()
+        let attempt = try {
+            with_timeout(std.time.millis(150)) { try slow_lease(pool) }
+        }
+        let elapsed = std.sys.Clock.now() - start
+        assert attempt is .Err(std.tasks.Timeout { .. })
+        assert elapsed < 1000000000
+        assert pool.stats().discarded == 1 && pool.stats().open == 0
+        provide { Checkout(pool) } {
+            assert Session.server_id() != first
+            assert sql.scalar<i64>("SELECT 42", [])? == 42
+        }
+    }
+}

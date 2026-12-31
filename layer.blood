@@ -1,0 +1,66 @@
+namespace mariadb
+
+/// Use Local with Security.Loopback. TLS requires explicit opt-in.
+pub layer Local = { tls.Disabled }
+pub layer ExperimentalTls = { tls.Unaudited }
+
+/// Per-session operations provided next to sql.Db.
+pub service Session {
+    fn ping() fails { sql.Error }
+    fn server_id() -> u32
+    fn server_version() -> str
+    fn last_insert_id() -> u64
+    fn last_error() -> Option<ServerError>
+    fn cached_statements() -> u64
+    fn buffer_capacity() -> u64
+    fn commit_uncertain() -> bool
+    fn execution_uncertain() -> bool
+    fn rollback_only() -> bool
+    fn is_broken() -> bool
+}
+
+fn new_session(c: Config) -> std.sync.Mutex<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let conn = connect(c)?
+    std.sync.Mutex.new<Conn>(move conn)
+}
+
+fn close_session(move session: std.sync.Mutex<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let conn = session.into_inner()
+    conn.close()
+}
+
+/// Owns one persistent connection for the entire provide block.
+pub layer Open(config: Config): sql.Db, Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let session: std.sync.Mutex<Conn> = new_session(config)?
+    defer close_session(move session)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        session.with(|mut c: Conn| -> sql.BatchOut { c.run(tx, kind, s, params, stmt_id)? })
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        session.with(|mut c: Conn| -> u64 { c.begin(mode)? })
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.commit(tx_id)? })
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.rollback(tx_id)? })
+    }
+    fn ping() fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.ping()? })
+    }
+    fn server_id() -> u32 { session.with(|mut c: Conn| -> u32 { c.server_id() }) }
+    fn server_version() -> str { session.with(|mut c: Conn| -> str { c.server_version() }) }
+    fn last_insert_id() -> u64 { session.with(|mut c: Conn| -> u64 { c.last_insert_id() }) }
+    fn last_error() -> Option<ServerError> {
+        session.with(|mut c: Conn| -> Option<ServerError> { c.last_error() })
+    }
+    fn commit_uncertain() -> bool { session.with(|mut c: Conn| -> bool { c.commit_uncertain() }) }
+    fn execution_uncertain() -> bool { session.with(|mut c: Conn| -> bool { c.execution_uncertain() }) }
+    fn rollback_only() -> bool { session.with(|mut c: Conn| -> bool { c.rollback_only() }) }
+    fn is_broken() -> bool { session.with(|mut c: Conn| -> bool { c.is_broken() }) }
+    fn buffer_capacity() -> u64 { session.with(|mut c: Conn| -> u64 { c.buffer_capacity() }) }
+    fn cached_statements() -> u64 { session.with(|mut c: Conn| -> u64 { c.cache.len() }) }
+}

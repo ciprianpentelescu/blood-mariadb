@@ -1,0 +1,70 @@
+namespace mariadb
+
+test "statement deadline is exact in seconds and bounded in configuration" {
+    let cfg = Config { user: "fixture", password: "", statement_ms: 86400000 }
+    validate(cfg)?
+    cfg.statement_ms = 86400001
+    assert (try validate(cfg)) is .Err(.Usage)
+    assert statement_limit(1).contains("=0,0.001,")
+    assert statement_limit(10).contains("=0,0.010,")
+    assert statement_limit(1250).contains("=0,1.250,")
+    assert statement_limit(86400000).contains("=0,86400.000,")
+}
+
+priv fn server_limit(base: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let cfg = base.clone()
+    cfg.statement_ms = 120
+    cfg.timeout_ms = 4000
+    let current = "SELECT CAST(ROUND(@@session.max_statement_time * 1000) AS SIGNED)"
+    let pool = Pool.open(cfg, 1)?
+    defer Pool.close(move pool)
+    let id = provide { Checkout(pool) } {
+        assert sql.scalar<i64>(current, [])? == 120
+        let _ = sql.exec("SET SESSION max_statement_time=0", [])?
+        let original = Session.server_id()
+        assert sql.scalar<i64>(current, [])? == 0
+        original
+    }
+    provide { Checkout(pool) } {
+        assert Session.server_id() == id
+        assert sql.scalar<i64>(current, [])? == 120
+        let _ = sql.exec("CREATE TEMPORARY TABLE slow_op(n INT) ENGINE=InnoDB", [])?
+        let tx = sql.Db.begin(.Deferred)?
+        let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO slow_op VALUES (1)", [], 0)?
+        let slow = try sql.Db.run(.In(tx), .Query, "SELECT SLEEP(1.5)", [], 0)
+        assert slow is .Err(.Timeout)
+        assert Session.last_error() is .Some(e) && e.code == 1969
+        assert !Session.execution_uncertain() && !Session.is_broken()
+        sql.Db.rollback(tx)?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM slow_op", [])? == 0
+        assert sql.scalar<i64>("SELECT 42", [])? == 42
+    }
+    assert pool.stats().discarded == 0
+    assert pool.stats().open == 1 && pool.stats().idle == 1
+    // Simulate an existing tighter per-session limit before initialization.
+    let c = connect(base)?
+    defer Conn.close(move c)
+    let _ = c.run(.Auto, .Exec, "SET SESSION max_statement_time=0.075", [], 0)?
+    c.wire.initialize(250)?
+    let result = c.run(.Auto, .Query, current, [], 0)?
+    assert result is .Rows { rows } && rows.items[0].vals[0] == sql.int(75)
+}
+
+@tag("live")
+test "live statement deadline preserves a stricter server limit and survives pool reset" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        server_limit(test_config()?)?
+    }
+}
+
+@tag("live")
+test "live statement deadline over TLS permits rollback on the same connection" {
+    provide { std.sys.Host, ExperimentalTls } {
+        if !fault_enabled() || std.sys.Env.var("BLOOD_MARIA_TEST_CA") is .None { return }
+        let cfg = test_config()?
+        cfg.host = "localhost"
+        cfg.security = .TlsPem(std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage)
+        server_limit(cfg)?
+    }
+}

@@ -1,0 +1,161 @@
+namespace mariadb
+
+// One absolute deadline for a full command, including all its response packets.
+fn deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), ms * 1000000)
+}
+
+fn remaining(until: u64) -> u64 needs { std.sys.Clock } fails { sql.Error } {
+    if std.tasks.scope_cancelled() { fail .Connection }
+    let now = std.sys.Clock.now()
+    if now >= until { fail .Timeout }
+    until - now
+}
+
+fn io_error(e: std.sys.IoError) -> sql.Error {
+    if e.kind is .TimedOut { return .Timeout }
+    .Connection
+}
+
+fn blocked(e: std.sys.IoError) -> bool {
+    if e.kind is .WouldBlock { return true }
+    if e.kind is .Other { code } { return code == std.os.EAGAIN }
+    false
+}
+
+linear enum Channel {
+    Plain(std.os.Fd),
+    Secure(tls.io.Stream),
+    Closed,
+}
+
+struct Readiness {
+    poll: std.sys.Poller,
+    interest: std.sys.Interest,
+    events: Vec<std.sys.PollEvent>,
+}
+
+linear struct Socket {
+    channel: Channel,
+    readiness: Readiness,
+}
+
+fn stop_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+fn Socket.close(move sock: Socket) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Socket { channel, readiness } = move sock
+    stop_poll(mut readiness.poll)
+    close_channel(move channel)
+}
+
+// MariaDB speaks first. On Windows, polling a pending connect for write
+// readiness can delay completion on loopback. Waiting for the
+// server greeting avoids spinning while keeping the connect deadline.
+fn start_socket(addr: std.sys.SocketAddr, until: u64) -> (std.os.Fd, bool) needs { std.sys.Net, std.sys.Clock } fails { sql.Error } {
+    let ns = remaining(until)?
+    if std.os.target() is .Windows {
+        let started = std.sys.Net.connect_start(addr) catch { e => fail io_error(e) }
+        return match move started {
+            .Connected { fd } => (move fd, false),
+            .InProgress { fd } => (move fd, true),
+        }
+    }
+    let timeout = std.os.Timespec { sec: (ns / 1000000000).to_i64(), nsec: (ns % 1000000000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { e => fail io_error(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io_error(e) }
+    (move fd, false)
+}
+
+fn dial(ip: std.sys.IpAddr, port: u16, until: u64) -> Socket needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let (fd, pending) = start_socket(std.sys.SocketAddr.from_ip(ip, port), until)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open() catch { e => fail io_error(e) }
+    let interest = std.sys.Interest.of(.Readable)
+    let ready = Readiness { poll, interest, events: [] }
+    errdefer stop_poll(mut ready.poll)
+    std.sys.Poll.register_fd(mut ready.poll, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch { e => fail io_error(e) }
+    if pending {
+        // A refused connection may never signal readability. Give the
+        // greeting a short head start, then check writability and SO_ERROR
+        // even if no bytes have arrived. Neither wait extends the deadline.
+        let first = std.num.min<u64>(deadline(5), until)
+        wait_io(mut ready, fd.borrow(), interest, first) catch {
+            sql.Error.Timeout => { let _ = remaining(until)? },
+            e => fail e,
+        }
+        wait_io(mut ready, fd.borrow(), std.sys.Interest.of(.Writable), until)?
+        let _ = remaining(until)?
+        std.sys.Net.connect_finish(fd) catch { e => fail io_error(e) }
+    }
+    Socket { channel: .Plain(move fd), readiness: ready }
+}
+
+fn connect_socket(c: Config, until: u64) -> Socket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { sql.Error } {
+    let host = if c.host == "localhost" { "127.0.0.1" } else { c.host.clone() }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return dial(ip, c.port, until)? }
+    if c.security is .Loopback { fail .Usage }
+    let answers = std.sys.Dns.resolve(host) catch { _ => fail sql.Error.Connection }
+    for answer in answers {
+        if (try std.sys.IpAddr.parse(answer)) is .Ok(ip) {
+            match try dial(ip, c.port, until) {
+                .Ok(socket) => return move socket,
+                .Err(.Timeout) => fail sql.Error.Timeout,
+                .Err(_) => (),
+            }
+        }
+    }
+    fail .Connection
+}
+
+fn wait_io(mut sock: Readiness, fd: std.os.BorrowedFd, interest: std.sys.Interest, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if sock.interest != interest {
+        std.sys.Poll.modify_fd(mut sock.poll, fd, std.sys.Token { raw: 1 }, interest) catch { e => fail io_error(e) }
+        sock.interest = interest
+    }
+    while true {
+        let ns = remaining(until)?
+        sock.events.clear()
+        let n = std.sys.Poll.wait(mut sock.poll, mut sock.events, .Some(ns)) catch {
+            e => if e.is_interrupted() { 0u64 } else { fail io_error(e) }
+        }
+        if n > 0 { return }
+    }
+}
+
+fn read_plain(fd: std.os.Fd, mut ready: Readiness, mut dst: std.bytes.Bytes, limit: u64, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    while true {
+        let _ = remaining(until)?
+        let n: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut dst, limit)?)
+        } catch {
+            e => if blocked(e) || e.is_interrupted() { .None } else { fail io_error(e) }
+        }
+        if n is .Some(count) {
+            if count == 0 { fail .Connection }
+            return
+        }
+        wait_io(mut ready, fd.borrow(), std.sys.Interest.of(.Readable), until)?
+    }
+}
+
+fn write_plain(fd: std.os.Fd, mut ready: Readiness, header: [u8], data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let pos = 0u64
+    while pos < header.len() + data.len() {
+        let _ = remaining(until)?
+        let a = std.num.min<u64>(pos, header.len())
+        let n: Option<u64> = try {
+            .Some(std.sys.Net.send_vectored2(fd, header[a..], data[(pos - a)..])?)
+        } catch {
+            e => if blocked(e) || e.is_interrupted() { .None } else { fail io_error(e) }
+        }
+        if n is .Some(count) {
+            if count == 0 { fail .Connection }
+            pos = pos + count
+        } else {
+            wait_io(mut ready, fd.borrow(), std.sys.Interest.of(.Writable), until)?
+        }
+    }
+}

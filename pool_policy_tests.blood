@@ -1,0 +1,232 @@
+namespace mariadb
+
+test "pool option bounds and monotonic expiry" {
+    PoolOptions {}.check()?
+    PoolOptions { max_idle_ms: 31536000000, max_lifetime_ms: 31536000000, max_waiters: 4096, acquire_ms: 86400000 }.check()?
+    for o in [PoolOptions { acquire_ms: 86400001 }, PoolOptions { max_waiters: 4097 },
+        PoolOptions { max_lifetime_ms: std.u64.MAX }, PoolOptions { max_idle_ms: 31536000001 }] {
+        assert (try o.check()) is .Err(.Usage)
+    }
+    assert !elapsed_limit(std.u64.MAX, 0, 0)
+    assert !elapsed_limit(999999, 0, 1)
+    assert !elapsed_limit(100, 101, 1)
+    assert elapsed_limit(1025000, 25000, 1)
+    assert elapsed_limit(std.u64.MAX, std.u64.MAX - 1000000, 1)
+}
+
+@tag("live")
+test "live pool policy times out while the holder remains usable" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open_with(cfg, 1, PoolOptions { acquire_ms: 120, max_waiters: 1 })?
+        defer Pool.close(move pool)
+        let first = provide { Checkout(pool) } {
+            let start = std.sys.Clock.now()
+            let attempt = try {
+                provide { Checkout(pool) } { Session.ping()? }
+            }
+            let elapsed = std.sys.Clock.now() - start
+            assert attempt is .Err(.Timeout)
+            assert elapsed >= 110000000 && elapsed < 2000000000
+            let s = pool.stats()
+            assert s.waiting == 0 && s.timeouts == 1 && s.open == 1 && s.idle == 0 && s.busy == 0
+            assert sql.scalar<i64>("SELECT 42", [])? == 42
+            Session.server_id()
+        }
+        provide { Checkout(pool) } { assert Session.server_id() == first }
+        let totals = pool.counters()
+        assert totals.created == 1 && totals.reused == 1 && totals.queued == 1 && totals.peak_open == 1
+        assert pool.stats().idle == 1 && pool.stats().discarded == 0
+    }
+}
+
+@tag("live")
+test "live pool policy acquisition deadline also bounds a silent handshake" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = Config { user: "fixture", password: "", database: "fixture", port, connect_ms: 5000 }
+        let pool = Pool.open_with(cfg, 1, PoolOptions { acquire_ms: 100 })?
+        defer Pool.close(move pool)
+        let start = std.sys.Clock.now()
+        let attempt = try { provide { Checkout(pool) } { Session.ping()? } }
+        let elapsed = std.sys.Clock.now() - start
+        assert attempt is .Err(.Timeout)
+        assert elapsed >= 90000000 && elapsed < 2000000000
+        assert pool.stats().open == 0 && pool.stats().timeouts == 1 && pool.counters().created == 0
+    }
+}
+
+@tag("live")
+test "live pool policy idle rotation pruning and return after lifetime" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        provide { std.sys.Clock.Test } {
+            let cfg = test_config()?
+            let pool = Pool.open_with(cfg, 1, PoolOptions { max_idle_ms: 60000 })?
+            defer Pool.close(move pool)
+            let a = provide { Checkout(pool) } { Session.server_id() }
+            std.sys.Clock.Test.advance(std.time.millis(61000))
+            provide { Checkout(pool) } { assert Session.server_id() != a }
+            assert pool.counters().expired == 1 && pool.counters().created == 2
+            std.sys.Clock.Test.advance(std.time.millis(61000))
+            assert pool.prune() == 1
+            assert pool.prune() == 0
+            assert pool.stats().open == 0 && pool.stats().discarded == 0 && pool.counters().expired == 2
+            let ttl = Pool.open_with(cfg, 1, PoolOptions { max_lifetime_ms: 60000 })?
+            defer Pool.close(move ttl)
+            provide { Checkout(ttl) } {
+                let id = sql.Db.begin(.Deferred)?
+                std.sys.Clock.Test.advance(std.time.millis(61000))
+                let _ = sql.Db.run(.In(id), .Query, "SELECT 42", [], 0)?
+                sql.Db.commit(id)?
+            }
+            assert ttl.stats().open == 0 && ttl.counters().expired == 1
+            assert ttl.stats().discarded == 0
+        }
+    }
+}
+
+priv fn wait_queue(pool: Pool, count: u64) -> bool needs { std.sys.Clock } {
+    let end = deadline(3000)
+    while pool.stats().waiting != count {
+        if std.sys.Clock.now() > end { return false }
+        std.time.sleep(std.time.millis(1))
+    }
+    true
+}
+
+priv fn hold_slot(pool: Pool, held: std.sync.WaitFlag, finish: std.sync.WaitFlag) -> u32 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls
+} fails { sql.Error } {
+    provide { Checkout(pool) } {
+        let tx = sql.Db.begin(.Deferred)?
+        held.notify_all()
+        if !finish.wait_cancel(.Some(10000000000)) { fail sql.Error.Timeout }
+        let _ = sql.Db.run(.In(tx), .Query, "SELECT 42", [], 0)?
+        sql.Db.commit(tx)?
+        Session.server_id()
+    }
+}
+
+priv fn queue_worker(pool: Pool, serial: std.sync.Atomic<u64>) -> (u32, u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls
+} fails { sql.Error } {
+    provide { Checkout(pool) } {
+        let order = serial.fetch_add(1, .SeqCst)
+        if sql.scalar<i64>("SELECT 42", [])? != 42 { fail sql.Error.Internal }
+        (Session.server_id(), order)
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live pool policy FIFO does not allow barging at queue capacity" {
+    provide { std.sys.Host, Local, std.tasks.PoolTasks } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open_with(cfg, 1, PoolOptions { acquire_ms: 6000, max_waiters: 2 })?
+        defer Pool.close(move pool)
+        let held = std.sync.WaitFlag.new()
+        let finish = std.sync.WaitFlag.new()
+        let serial = std.sync.Atomic.new<u64>(0)
+        scope {
+            let holder = fork { hold_slot(pool, held, finish)? }
+            assert held.wait_cancel(.Some(3000000000))
+            let a = fork { queue_worker(pool, serial)? }
+            assert wait_queue(pool, 1)
+            let b = fork { queue_worker(pool, serial)? }
+            assert wait_queue(pool, 2)
+            assert (try queue_worker(pool, serial)) is .Err(.Busy)
+            finish.notify_all()
+            let h = std.tasks.Task.join(move holder)
+            let first = std.tasks.Task.join(move a)
+            let second = std.tasks.Task.join(move b)
+            let id = h?
+            assert first? == (id, 0u64)
+            assert second? == (id, 1u64)
+        }
+        let stats = pool.stats()
+        let counters = pool.counters()
+        assert stats.waiting == 0 && stats.open == 1 && stats.idle == 1 && stats.busy == 1
+        assert counters.peak_waiting == 2 && counters.peak_open == 1
+        assert counters.queued == 2 && counters.reused == 2 && counters.created == 1
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live pool policy draining wakes waiters and lets the active transaction finish" {
+    provide { std.sys.Host, Local, std.tasks.PoolTasks } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open_with(cfg, 1, PoolOptions { acquire_ms: 6000 })?
+        defer Pool.close(move pool)
+        let held = std.sync.WaitFlag.new()
+        let finish = std.sync.WaitFlag.new()
+        let serial = std.sync.Atomic.new<u64>(0)
+        scope {
+            let holder = fork { hold_slot(pool, held, finish)? }
+            assert held.wait_cancel(.Some(3000000000))
+            let a = fork { queue_worker(pool, serial)? }
+            let b = fork { queue_worker(pool, serial)? }
+            assert wait_queue(pool, 2)
+            pool.drain()
+            assert pool.stats().draining && pool.stats().open == 1
+            assert wait_queue(pool, 0)
+            assert (try queue_worker(pool, serial)) is .Err(.Connection)
+            finish.notify_all()
+            let result = std.tasks.Task.join(move holder)
+            assert std.tasks.Task.join(move a) is .Err(.Connection)
+            assert std.tasks.Task.join(move b) is .Err(.Connection)
+            assert result is .Ok(_)
+        }
+        pool.drain()
+        assert pool.counters().drained == 1
+        assert pool.stats().open == 0 && pool.stats().idle == 0 && pool.stats().discarded == 0
+        let free = Pool.open(cfg, 2)?
+        defer Pool.close(move free)
+        provide { Checkout(free) } { provide { Checkout(free) } { Session.ping()? } }
+        assert free.stats().idle == 2
+        free.drain()
+        assert free.stats().open == 0 && free.counters().drained == 2
+    }
+}
+
+@tag("live")
+@timeout(ms: 30000)
+test "live pool policy canceled ticket frees queue space" {
+    provide { std.sys.Host, Local, std.tasks.PoolTasks } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open_with(cfg, 1, PoolOptions { acquire_ms: 6000, max_waiters: 1 })?
+        defer Pool.close(move pool)
+        let held = std.sync.WaitFlag.new()
+        let finish = std.sync.WaitFlag.new()
+        let serial = std.sync.Atomic.new<u64>(0)
+        scope {
+            let holder = fork { hold_slot(pool, held, finish)? }
+            assert held.wait_cancel(.Some(3000000000))
+            // Task.cancel cancels the entire enclosing scope. The holder
+            // and the next request belong to the still-live outer scope.
+            scope {
+                let a = fork { queue_worker(pool, serial)? }
+                assert wait_queue(pool, 1)
+                std.tasks.Task.cancel(move a)
+            }
+            assert wait_queue(pool, 0)
+            let b = fork { queue_worker(pool, serial)? }
+            assert wait_queue(pool, 1)
+            finish.notify_all()
+            let h = std.tasks.Task.join(move holder)
+            let worker = std.tasks.Task.join(move b)
+            assert worker? == (h?, 0u64)
+        }
+        assert pool.stats().timeouts == 0 && pool.stats().discarded == 0
+        assert pool.stats().waiting == 0 && pool.stats().open == 1
+        assert pool.counters().queued == 2 && pool.counters().reused == 1
+    }
+}

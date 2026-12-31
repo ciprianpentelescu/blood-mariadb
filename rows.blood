@@ -1,0 +1,140 @@
+namespace mariadb
+
+@derive(Copy)
+struct Field {
+    kind: u8,
+    charset: u16,
+    unsigned: bool,
+    decimals: u8,
+}
+
+fn column(data: [u8]) -> (str, Field) fails { sql.Error } {
+    let r = std.bytes.Reader.new(data)
+    for _i in 0u64..4u64 {
+        let n = take_len(mut r)?
+        let _ = r.skip(n) ?? fail sql.Error.Decode
+    }
+    let name = take_text(mut r)?
+    let original = take_len(mut r)?
+    let _ = r.skip(original) ?? fail sql.Error.Decode
+    if take_len(mut r)? != 12 || r.remaining() != 12 { fail .Decode }
+    let charset = r.u16_le() ?? fail sql.Error.Decode
+    let _ = r.skip(4) ?? fail sql.Error.Decode
+    let kind = r.u8() ?? fail sql.Error.Decode
+    let flags = r.u16_le() ?? fail sql.Error.Decode
+    let decimals = r.u8() ?? fail sql.Error.Decode
+    (name, Field { kind, charset, unsigned: (flags & 32) != 0, decimals })
+}
+
+fn digits(mut dst: std.bytes.Bytes, value: u64, width: u64) {
+    let s = std.text.show(value)
+    if s.len() < width {
+        for _i in s.len()..width { dst.push_byte(48) }
+    }
+    dst.push_str(s)
+}
+
+fn temporal(mut r: std.bytes.Reader, f: Field) -> sql.Val fails { sql.Error } {
+    let size = r.u8() ?? fail sql.Error.Decode
+    let out = std.bytes.Bytes.new()
+    let hour = 0u64
+    let minute = 0u8
+    let second = 0u8
+    let micros = 0u32
+    if f.kind == TIME {
+        if size != 0 && size != 8 && size != 12 { fail .Decode }
+        if size != 0 {
+            let sign = r.u8() ?? fail sql.Error.Decode
+            if sign > 1 { fail .Decode }
+            if sign == 1 { out.push_byte(45) }
+            let days = r.u32_le() ?? fail sql.Error.Decode
+            hour = days.to_u64() * 24
+        }
+    } else {
+        if size != 0 && size != 4 && size != 7 && size != 11 { fail .Decode }
+        if f.kind == DATE && size > 4 { fail .Decode }
+        let y = if size == 0 { 0u16 } else { r.u16_le() ?? fail sql.Error.Decode }
+        let m = if size == 0 { 0u8 } else { r.u8() ?? fail sql.Error.Decode }
+        let d = if size == 0 { 0u8 } else { r.u8() ?? fail sql.Error.Decode }
+        if y > 9999 || m > 12 || d > 31 { fail .Decode }
+        digits(mut out, y.to_u64(), 4)
+        out.push_byte(45)
+        digits(mut out, m.to_u64(), 2)
+        out.push_byte(45)
+        digits(mut out, d.to_u64(), 2)
+        if f.kind == DATE { return .Text(out.to_str() catch { _ => fail sql.Error.Decode }) }
+        out.push_byte(32)
+    }
+    if size >= 7 {
+        let h = r.u8() ?? fail sql.Error.Decode
+        if h > 23 { fail .Decode }
+        hour = hour + h.to_u64()
+        minute = r.u8() ?? fail sql.Error.Decode
+        second = r.u8() ?? fail sql.Error.Decode
+        if size >= 11 { micros = r.u32_le() ?? fail sql.Error.Decode }
+    }
+    if minute > 59 || second > 59 || micros > 999999 || f.decimals > 6 { fail .Decode }
+    digits(mut out, hour, 2)
+    out.push_byte(58)
+    digits(mut out, minute.to_u64(), 2)
+    out.push_byte(58)
+    digits(mut out, second.to_u64(), 2)
+    if f.decimals > 0 {
+        out.push_byte(46)
+        let fraction = std.bytes.Bytes.new()
+        digits(mut fraction, micros.to_u64(), 6)
+        out.push_bytes(fraction.view_range(0, f.decimals.to_u64()))
+    }
+    .Text(out.to_str() catch { _ => fail sql.Error.Decode })
+}
+
+fn cell(mut r: std.bytes.Reader, f: Field) -> sql.Val fails { sql.Error } {
+    let t = f.kind
+    if t == TINY {
+        let v = r.u8() ?? fail sql.Error.Decode
+        return .Int(if f.unsigned { v.to_i64() } else { v.to_i8().to_i64() })
+    }
+    if t == SHORT || t == YEAR {
+        let v = r.u16_le() ?? fail sql.Error.Decode
+        return .Int(if f.unsigned { v.to_i64() } else { v.to_i16().to_i64() })
+    }
+    if t == LONG || t == INT24 {
+        let v = r.u32_le() ?? fail sql.Error.Decode
+        return .Int(if f.unsigned { v.to_i64() } else { v.to_i32().to_i64() })
+    }
+    if t == LONGLONG {
+        let v = r.u64_le() ?? fail sql.Error.Decode
+        // Never narrow an unsigned value into a negative signed integer.
+        if f.unsigned && v > std.i64.MAX.to_u64() { return .Text(std.text.show(v)) }
+        return .Int(v.to_i64())
+    }
+    if t == FLOAT { return .Real(std.f32.from_bits(r.u32_le() ?? fail sql.Error.Decode).to_f64()) }
+    if t == DOUBLE { return .Real(std.f64.from_bits(r.u64_le() ?? fail sql.Error.Decode)) }
+    if t == DATE || t == DATETIME || t == TIMESTAMP || t == TIME { return temporal(mut r, f)? }
+    if t == DECIMAL || t == NEWDECIMAL { return .Text(take_text(mut r)?) }
+    if t == BIT || t == GEOMETRY || t == 15 || t >= 245 {
+        let n = take_len(mut r)?
+        let bytes = r.take(n) ?? fail sql.Error.Decode
+        if f.charset == 63 || t == BIT || t == GEOMETRY { return sql.bytes(bytes) }
+        return .Text(std.bytes.to_str(bytes) catch { _ => fail sql.Error.Decode })
+    }
+    fail .Decode
+}
+
+fn binary_row(data: [u8], fields: [Field]) -> sql.Record fails { sql.Error } {
+    // Two reserved bits precede the first column in result rows.
+    let start = 1 + (fields.len() + 9) / 8
+    if data.len() < start || data[0] != 0 { fail .Decode }
+    let r = std.bytes.Reader.new(data[start..])
+    let vals = Vec.with_capacity<sql.Val>(fields.len())
+    for i in 0u64..fields.len() {
+        let bit = i + 2
+        if (data[1 + bit / 8] & (1u8 << (bit % 8).to_u8())) != 0 {
+            vals.push(.Null)
+        } else {
+            vals.push(cell(mut r, fields[i])?)
+        }
+    }
+    if r.remaining() != 0 { fail .Decode }
+    sql.Record { vals }
+}

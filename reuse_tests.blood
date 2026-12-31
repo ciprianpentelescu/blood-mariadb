@@ -1,0 +1,83 @@
+namespace mariadb
+
+// Two logically independent callers on the same physical MariaDB connection.
+priv fn clean_handoff(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let pool = Pool.open_with(cfg, 1, PoolOptions { acquire_ms: 4000 })?
+    defer Pool.close(move pool)
+    let id = provide { Checkout(pool) } {
+        let session = Session.server_id()
+        let _ = sql.exec("SET @tenant_id=777", [])?
+        let _ = sql.exec("SET SESSION time_zone='+03:00'", [])?
+        let _ = sql.exec("SET SESSION sql_mode='ANSI_QUOTES'", [])?
+        let _ = sql.exec("SET SESSION completion_type=1", [])?
+        let _ = sql.exec("CREATE TEMPORARY TABLE tenant_data (n INT PRIMARY KEY) ENGINE=InnoDB", [])?
+        let _ = sql.exec("INSERT INTO tenant_data VALUES (42)", [])?
+        assert sql.scalar<i64>("SELECT CAST(GET_LOCK(?,0) AS SIGNED)", [sql.text("guard_$session")])? == 1
+        assert sql.scalar<i64>("SELECT CAST(LAST_INSERT_ID(321) AS SIGNED)", [])? == 321
+        let _ = sql.exec("USE information_schema", [])?
+        session
+    }
+    assert pool.stats().idle == 1
+    provide { Checkout(pool) } {
+        assert Session.server_id() == id
+        assert Session.last_error() is .None && Session.last_insert_id() == 0
+        assert !Session.rollback_only() && !Session.commit_uncertain() && !Session.execution_uncertain()
+        assert Session.cached_statements() == 0
+        assert sql.scalar<str>("SELECT DATABASE()", [])? == cfg.database
+        assert sql.scalar<i64>("SELECT @tenant_id IS NULL", [])? == 1
+        assert sql.scalar<i64>("SELECT @@session.time_zone = @@global.time_zone", [])? == 1
+        assert sql.scalar<i64>("SELECT @@session.sql_mode = @@global.sql_mode", [])? == 1
+        assert sql.scalar<i64>("SELECT @@session.completion_type = @@global.completion_type", [])? == 1
+        assert sql.scalar<i64>("SELECT @@session.character_set_client = 'utf8mb4'", [])? == 1
+        assert sql.scalar<i64>("SELECT CAST(IS_FREE_LOCK(?) AS SIGNED)", [sql.text("guard_$id")])? == 1
+        assert sql.scalar<i64>("SELECT CAST(LAST_INSERT_ID() AS SIGNED)", [])? == 0
+        assert (try sql.scalar<i64>("SELECT n FROM tenant_data", [])) is .Err(.NotFound)
+        assert sql.scalar<i64>("SELECT 42", [])? == 42
+    }
+    assert pool.stats().discarded == 0 && pool.counters().reused == 1
+}
+
+@tag("live")
+test "live pool policy resets named locks session variables and server insert ID" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        clean_handoff(test_config()?)?
+    }
+}
+
+@tag("live")
+test "live pool policy TLS isolates successive borrowers" {
+    provide { std.sys.Host, ExperimentalTls } {
+        if !fault_enabled() || std.sys.Env.var("BLOOD_MARIA_TEST_CA") is .None { return }
+        let cfg = test_config()?
+        cfg.host = "localhost"
+        cfg.security = .TlsPem(std.sys.Env.var("BLOOD_MARIA_TEST_CA") ?? fail sql.Error.Usage)
+        clean_handoff(cfg)?
+    }
+}
+
+@tag("live")
+test "live pool policy handles stale connections and failed reset without leaking a slot" {
+    provide { std.sys.Host, Local } {
+        if !fault_enabled() { return }
+        let cfg = test_config()?
+        let pool = Pool.open_with(cfg, 1, PoolOptions { acquire_ms: 2500 })?
+        defer Pool.close(move pool)
+        let first = provide { Checkout(pool) } { Session.server_id() }
+        stop_own_session(cfg, first)?
+        let next = provide { Checkout(pool) } {
+            let uid = Session.server_id()
+            assert uid != first
+            assert sql.scalar<i64>("SELECT 42", [])? == 42
+            stop_own_session(cfg, uid)?
+            uid
+        }
+        assert pool.stats().open == 0 && pool.stats().discarded == 2
+        provide { Checkout(pool) } {
+            assert Session.server_id() != next
+            assert sql.scalar<i64>("SELECT 42", [])? == 42
+        }
+        assert pool.stats().open == 1 && pool.stats().idle == 1
+        assert pool.counters().created == 3 && pool.counters().peak_open == 1
+    }
+}

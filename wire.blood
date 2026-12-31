@@ -1,0 +1,81 @@
+namespace mariadb
+
+// Binary integer helpers. Length 0xfb is SQL NULL only in nullable text rows.
+// Our length-delimited fields are non-null, including binary row payloads.
+fn take_len(mut r: std.bytes.Reader) -> u64 fails { sql.Error } {
+    let n = r.u8() ?? fail sql.Error.Decode
+    if n < 251 { return n.to_u64() }
+    if n == 252 { return (r.u16_le() ?? fail sql.Error.Decode).to_u64() }
+    if n == 253 {
+        let lo = r.u16_le() ?? fail sql.Error.Decode
+        let hi = r.u8() ?? fail sql.Error.Decode
+        return lo.to_u64() | (hi.to_u64() << 16)
+    }
+    if n == 254 { return r.u64_le() ?? fail sql.Error.Decode }
+    fail .Decode
+}
+
+fn put_len(mut dst: Vec<u8>, n: u64) {
+    if n < 251 {
+        dst.push(n.to_u8())
+    } else if n < 65536 {
+        dst.push(252)
+        dst.push_u16_le(n.to_u16())
+    } else if n < 16777216 {
+        dst.push(253)
+        dst.push_u16_le((n & 65535).to_u16())
+        dst.push((n >> 16).to_u8())
+    } else {
+        dst.push(254)
+        dst.push_u64_le(n)
+    }
+}
+
+fn take_text(mut r: std.bytes.Reader) -> str fails { sql.Error } {
+    let n = take_len(mut r)?
+    let data = r.take(n) ?? fail sql.Error.Decode
+    std.bytes.to_str(data) catch { _ => fail sql.Error.Decode }
+}
+
+fn take_z(mut r: std.bytes.Reader) -> str fails { sql.Error } {
+    let value = Vec.new<u8>()
+    while r.remaining() > 0 {
+        let c = r.u8() ?? fail sql.Error.Decode
+        if c == 0 { return std.bytes.to_str(value) catch { _ => fail sql.Error.Decode } }
+        if value.len() >= 255 { fail .Decode }
+        value.push(c)
+    }
+    fail .Decode
+}
+
+fn put_z(mut dst: Vec<u8>, value: str) {
+    dst.push_bytes(value)
+    dst.push(0)
+}
+
+fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(data.len())
+    v.push_bytes(data)
+    v
+}
+
+fn no_nul(s: str) -> bool {
+    std.bytes.find_byte(s, 0, s.len(), 0) == s.len()
+}
+
+test "length encodings use correct boundaries" {
+    let v = Vec.new<u8>()
+    let values: [u64; 9] = [0, 250, 251, 65535, 65536, 16777215, 16777216, 4294967296, std.u64.MAX]
+    for n in values { put_len(mut v, n) }
+    let r = std.bytes.Reader.new(v)
+    for n in values { assert take_len(mut r)? == n }
+    assert r.remaining() == 0
+}
+
+test "length encodings reject reserved and truncated values" {
+    for tag in [251u8, 252u8, 253u8, 254u8, 255u8] {
+        let bytes = [tag]
+        let r = std.bytes.Reader.new(bytes)
+        assert (try take_len(mut r)) is .Err(.Decode)
+    }
+}

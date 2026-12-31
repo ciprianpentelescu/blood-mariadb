@@ -1,0 +1,158 @@
+namespace loadtest
+
+// Pressure is measured from the checkout request until delivery of the
+// validated session. Each borrower then verifies its state before and after
+// setting an application variable. Every pass includes a real reset on return.
+priv fn borrow_many(pool: mariadb.Pool, tenant: i64, n: u64) -> Vec<u64> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls
+} fails { sql.Error } {
+    let samples = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let start = std.perf.now_ns()
+        provide { mariadb.Checkout(pool) } {
+            samples.push(std.perf.now_ns() - start)
+            if sql.scalar<i64>("SELECT @blood_tenant IS NULL", [])? != 1 { fail sql.Error.Internal }
+            let value = tenant * 1000000 + i.to_i64()
+            let _ = sql.exec("SET @blood_tenant=?", [sql.int(value)])?
+            if sql.scalar<i64>("SELECT CAST(@blood_tenant AS SIGNED)", [])? != value { fail sql.Error.Internal }
+        }
+    }
+    samples
+}
+
+priv fn borrow_four(pool: mariadb.Pool, first: i64, n: u64) -> Vec<u64> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks
+} fails { sql.Error } {
+    let (a,b,c,d) = all {
+        borrow_many(pool, first, n)?, borrow_many(pool, first + 1, n)?,
+        borrow_many(pool, first + 2, n)?, borrow_many(pool, first + 3, n)?
+    }
+    a.append_copy(b)
+    a.append_copy(c)
+    a.append_copy(d)
+    a
+}
+
+priv fn eight(pool: mariadb.Pool, n: u64) -> Vec<u64> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks
+} fails { sql.Error } {
+    let (left,right) = all { borrow_four(pool, 1, n)?, borrow_four(pool, 5, n)? }
+    left.append_copy(right)
+    left
+}
+
+fn pressure(cfg: mariadb.Config, n: u64, rounds: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    tls.Tls, std.sys.Stdio, std.tasks.Tasks
+} fails { sql.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("round,transport,workers,completed,elapsed_ns,p50_ns,p95_ns,p99_ns,max_ns,peak_open,peak_waiting,queued,created,reused,idle,discarded,busy,timeouts,failed,drained\n")?
+    let link = transport(cfg)
+    for round in 1u64..(rounds + 1) {
+        let options = mariadb.PoolOptions { acquire_ms: 5000, max_waiters: 6 }
+        let pool = mariadb.Pool.open_with(cfg, 2, options)?
+        defer mariadb.Pool.close(move pool)
+        let start = std.perf.now_ns()
+        let a = eight(pool, n)?
+        let elapsed = std.perf.now_ns() - start
+        let completed = a.len()
+        let s = pool.stats()
+        let counters = pool.counters()
+        if completed != n * 8 || s.waiting != 0 || s.open != 2 || s.idle != 2 { fail sql.Error.Internal }
+        if counters.created != 2 || counters.reused != completed - 2 || counters.peak_open != 2 { fail sql.Error.Internal }
+        if counters.queued == 0 || counters.peak_waiting > 6 || s.busy + s.discarded + s.timeouts + counters.failed != 0 { fail sql.Error.Internal }
+        pool.drain()
+        let drained = pool.counters().drained
+        if pool.stats().open != 0 || drained != 2 { fail sql.Error.Internal }
+        a.sort_by_key(|x: u64| -> u64 { x })
+        let p50 = rank(a, 50)
+        let p95 = rank(a, 95)
+        let p99 = rank(a, 99)
+        let top = a[completed - 1]
+        std.sys.Stdio.write_out("$round,$link,8,$completed,$elapsed,$p50,$p95,$p99,$top,${counters.peak_open},${counters.peak_waiting},${counters.queued},${counters.created},${counters.reused},${s.idle},${s.discarded},${s.busy},${s.timeouts},${counters.failed},$drained\n")?
+    }
+}
+
+priv fn wait_stage(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while !std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() - start > 45000000000 { fail sql.Error.Timeout }
+        std.time.sleep(std.time.millis(15))
+    }
+}
+
+priv fn mark(path: str) needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail sql.Error.Usage }
+    std.sys.Fs.write(path, std.bytes.of_str("ok"))?
+}
+
+// The isolated test harness stops its OWN MariaDB instance only after
+// both borrowers have a pending update. This process stays alive across
+// each restart. No application statement is retried.
+fn restart(base: mariadb.Config, dir: str, rounds: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    tls.Tls, std.sys.Stdio, std.sys.Fs
+} fails { sql.Error, std.sys.IoError } {
+    if dir.len() == 0 || !std.sys.Fs.exists("$dir/isolated")? { fail sql.Error.Usage }
+    let cfg = base.clone()
+    cfg.connect_ms = 2000
+    cfg.timeout_ms = 3500
+    let link = transport(cfg)
+    let name = "blood_restart_$link"
+    let pool = mariadb.Pool.open_with(cfg, 2, mariadb.PoolOptions { acquire_ms: 2500 })?
+    defer mariadb.Pool.close(move pool)
+    std.sys.Stdio.write_out("round,transport,rolled_back_value,confirmed_value,down_ns,ready_to_result_ns,open,idle,discarded,down_failures,timeouts,created,reused\n")?
+    provide { mariadb.Checkout(pool) } {
+        let _ = sql.exec("CREATE TABLE $name(id INT PRIMARY KEY,n INT) ENGINE=InnoDB", [])?
+        let _ = sql.exec("INSERT INTO $name VALUES (1,0)", [])?
+    }
+    for round in 1u64..(rounds + 1) {
+        let marker = "$dir/$round"
+        let prev = round.to_i64() - 1
+        provide { mariadb.Checkout(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            let changed = sql.Db.run(.In(tx), .Exec, "UPDATE $name SET n=n+1000 WHERE id=1", [], 1)?
+            if !(changed is .Exec { changes: 1 }) { fail sql.Error.Internal }
+            provide { mariadb.Checkout(pool) } {
+                if sql.scalar<i64>("SELECT n FROM $name WHERE id=1", [])? != prev { fail sql.Error.Internal }
+            }
+            if pool.stats().open != 2 || pool.stats().idle != 1 { fail sql.Error.Internal }
+            mark("$marker-$link-ready")?
+            wait_stage("$marker-down")?
+            let result = try sql.Db.run(.In(tx), .Query, "SELECT 42", [], 0)
+            if !(result is .Err(.Connection)) || !mariadb.Session.is_broken() || mariadb.Session.commit_uncertain() {
+                fail sql.Error.Internal
+            }
+        }
+        let down = std.perf.now_ns()
+        let unavailable = try { provide { mariadb.Checkout(pool) } { mariadb.Session.ping()? } }
+        let down_ns = std.perf.now_ns() - down
+        if !(unavailable is .Err(.Connection)) && !(unavailable is .Err(.Timeout)) { fail sql.Error.Internal }
+        let lost = pool.stats()
+        if lost.open != 0 || lost.waiting != 0 || lost.discarded != round * 2 { fail sql.Error.Internal }
+        if lost.timeouts + pool.counters().failed != round { fail sql.Error.Internal }
+        mark("$marker-$link-offline")?
+        wait_stage("$marker-up")?
+        let start = std.perf.now_ns()
+        let before = provide { mariadb.Checkout(pool) } {
+            sql.scalar<i64>("SELECT n FROM $name WHERE id=1", [])?
+        }
+        let ns = std.perf.now_ns() - start
+        if before != prev { fail sql.Error.Internal }
+        let after = provide { mariadb.Checkout(pool) } {
+            sql.tx(|mut tx: sql.Tx| -> () {
+                let id = tx.id()
+                provide { sql.InTx(id) } {
+                    if sql.exec("UPDATE $name SET n=n+1 WHERE id=1 AND n=?", [sql.int(prev)])? != 1 { fail sql.Error.Internal }
+                }
+            })?
+            sql.scalar<i64>("SELECT n FROM $name WHERE id=1", [])?
+        }
+        if after != round.to_i64() { fail sql.Error.Internal }
+        let s = pool.stats()
+        let c = pool.counters()
+        if s.open != 1 || s.idle != 1 || c.created != 2 * round + 1 { fail sql.Error.Internal }
+        std.sys.Stdio.write_out("$round,$link,$before,$after,$down_ns,$ns,${s.open},${s.idle},${s.discarded},${c.failed},${s.timeouts},${c.created},${c.reused}\n")?
+    }
+    pool.drain()
+    if pool.stats().open != 0 || pool.counters().drained != 1 { fail sql.Error.Internal }
+}

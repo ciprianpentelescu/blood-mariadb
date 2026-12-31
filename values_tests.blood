@@ -1,0 +1,124 @@
+namespace mariadb
+
+fn revert_delete() needs { sql.Db } fails { sql.Error } {
+    sql.savepoint(|| -> () {
+        let _ = sql.exec("DELETE FROM stmt_probe", [])?
+        fail sql.Error.Constraint
+    })?
+}
+
+@derive(sql.Row)
+struct Measures {
+    n: i64,
+    s: i64,
+    big: str,
+    price: str,
+    d: str,
+    stamp: str,
+    duration: str,
+    none: Option<i64>,
+    last_value_text: str,
+}
+
+@tag("live")
+test "live temporal decimal unsigned and null bitmap" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Local, Open(cfg) } {
+            let row = sql.query_one<Measures>("SELECT CAST(? AS SIGNED) AS n, -1 AS s, CAST('18446744073709551615' AS UNSIGNED) AS big, CAST('23.500' AS DECIMAL(8,3)) AS price, DATE '2024-02-29' AS d, CAST('2024-10-12 11:22:33.004' AS DATETIME(3)) AS stamp, CAST('-27:14:04.123456' AS TIME(6)) AS duration, NULL AS none, 'last' AS last_value_text", [sql.int(std.i64.MIN)])?
+            assert row.n == std.i64.MIN && row.s == -1
+            assert row.big == "18446744073709551615"
+            assert row.price == "23.500"
+            assert row.d == "2024-02-29"
+            assert row.stamp == "2024-10-12 11:22:33.004"
+            assert row.duration == "-27:14:04.123456"
+            assert row.none is .None && row.last_value_text == "last"
+        }
+    }
+}
+
+@tag("live")
+test "live session cache eviction errors savepoints and read only" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.cache_size = 1
+        provide { Local, Open(cfg) } {
+            let _ = sql.exec("CREATE TEMPORARY TABLE stmt_probe(n INT) ENGINE=InnoDB", [])?
+            for i in 1u64..4u64 {
+                let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO stmt_probe VALUES (?)", [sql.int(i.to_i64())], 11)?
+                assert Session.cached_statements() == 1
+            }
+            let _ = sql.Db.run(.Auto, .Exec, "DELETE FROM stmt_probe WHERE n = ?", [sql.int(2)], 11)?
+            assert Session.cached_statements() == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM stmt_probe", [])? == 2
+            assert (try sql.exec("DELETE FROM stmt_probe WHERE n=?", [])) is .Err(.Usage)
+            assert (try sql.exec("SELECT 1", [])) is .Err(.Usage)
+            assert (try sql.exec("THIS IS INVALID SQL", [])) is .Err(.Syntax { .. })
+            assert (try sql.exec_script("SELECT 1; SELECT 2")) is .Err(.Usage)
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let id = tx.id()
+                provide { sql.InTx(id) } {
+                    let _ = sql.exec("INSERT INTO stmt_probe VALUES (7)", [])?
+                    let res = try revert_delete()
+                    assert res is .Err(.Constraint)
+                    assert sql.scalar<i64>("SELECT COUNT(*) FROM stmt_probe", [])? == 3
+                }
+            })?
+            let id = sql.Db.begin(.ReadOnly)?
+            provide { sql.InTx(id) } {
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM stmt_probe", [])? == 3
+            }
+            sql.Db.commit(id)?
+            assert (try sql.Db.commit(id)) is .Err(.Transaction)
+            assert (try sql.Db.begin(.Exclusive)) is .Err(.Usage)
+            Session.ping()?
+        }
+    }
+}
+
+@tag("live")
+test "live row limit poisons an incomplete stream" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.max_rows = 1
+        provide { Local, Open(cfg) } {
+            assert (try sql.scalar<i64>("SELECT 1 UNION ALL SELECT 2", [])) is .Err(.Decode)
+            assert (try Session.ping()) is .Err(.Connection)
+        }
+    }
+}
+
+@tag("live")
+test "live deadline stops a slow query" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        cfg.timeout_ms = 80
+        provide { Local, Open(cfg) } {
+            assert (try sql.scalar<i64>("SELECT SLEEP(1)", [])) is .Err(.Timeout)
+            assert (try Session.ping()) is .Err(.Connection)
+        }
+    }
+}
+
+@tag("live")
+test "live long blob and packet sequence wrap" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_MARIA_LIVE") != .Some("1") { return }
+        let cfg = test_config()?
+        provide { Local, Open(cfg) } {
+            let source = std.bytes.Bytes.zeroed(150000)
+            let data = sql.scalar<Vec<u8>>("SELECT CAST(? AS BINARY)", [sql.bytes(source)])?
+            assert data.len() == 150000 && data[149999] == 0
+            let rows = sql.Db.run(.Auto, .Query, "SELECT seq FROM seq_1_to_512", [], 0)?
+            if rows is .Rows { rows: output } {
+                assert output.items.len() == 512
+                assert output.items[511].vals[0] == sql.int(512)
+            } else { fail sql.Error.Internal }
+            Session.ping()?
+        }
+    }
+}

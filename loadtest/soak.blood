@@ -1,0 +1,61 @@
+namespace loadtest
+
+// The anchor stays open for the entire run. Its temporary InnoDB table
+// makes a lost connection, failed rollback or accidental reconnect visible.
+fn cycle(i: u64, mut expected: i64) needs { sql.Db } fails { sql.Error } {
+    let commit = i % 2 == 1
+    let id = sql.Db.begin(.Deferred)?
+    provide { sql.InTx(id) } {
+        if sql.exec("UPDATE soak_anchor SET n=n+1 WHERE id=1", [])? != 1 { fail sql.Error.Internal }
+        if sql.scalar<i64>("SELECT n FROM soak_anchor WHERE id=1", [])? != expected + 1 { fail sql.Error.Internal }
+    }
+    if commit {
+        sql.Db.commit(id)?
+        expected = expected + 1
+    } else {
+        sql.Db.rollback(id)?
+    }
+    if sql.scalar<i64>("SELECT n FROM soak_anchor WHERE id=1", [])? != expected { fail sql.Error.Internal }
+    if i % 10 == 0 {
+        let duplicate = try sql.exec("INSERT INTO soak_anchor VALUES (1, -1)", [])
+        if !(duplicate is .Err(.UniqueViolation)) { fail sql.Error.Internal }
+        if sql.scalar<i64>("SELECT n FROM soak_anchor WHERE id=1", [])? != expected { fail sql.Error.Internal }
+    }
+}
+
+fn soak(cfg: mariadb.Config, seconds: u64, batch: u64, blobs: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let pool = mariadb.Pool.open(cfg, 4)?
+    defer mariadb.Pool.close(move pool)
+    provide { mariadb.Open(cfg) } {
+        let original = mariadb.Session.server_id()
+        let _ = sql.exec("CREATE TEMPORARY TABLE soak_anchor(id INT PRIMARY KEY,n BIGINT) ENGINE=InnoDB", [])?
+        let _ = sql.exec("INSERT INTO soak_anchor VALUES(1,0)", [])?
+        let expected = 0i64
+        let _ = concurrent(pool, 4, 100)?
+        let stmt = sql"SELECT CAST(? AS BINARY)".prepare()?
+        let data = std.bytes.Bytes.zeroed(if blobs { 1048576u64 } else { 0u64 })
+        let begin = std.perf.now_ns()
+        for i in 1u64..(seconds + 1) {
+            cycle(i, mut expected)?
+            if blobs && i % 10 == 0 {
+                changing_blob(stmt, mut data, i, i % 20 == 0)?
+                if mariadb.Session.buffer_capacity() > cfg.retain_bytes { fail sql.Error.Internal }
+            }
+            let start = std.perf.now_ns()
+            let samples = concurrent(pool, 4, batch)?
+            let elapsed = std.perf.now_ns() - start
+            let stats = pool.stats()
+            if samples.len() != batch * 4 || stats.open != stats.idle || stats.discarded != 0 || stats.open > 4 { fail sql.Error.Internal }
+            if sql.scalar<i64>("SELECT CONNECTION_ID()", [])? != original.to_i64() { fail sql.Error.Internal }
+            let target = begin + i * 1000000000
+            let now = std.perf.now_ns()
+            if now < target { std.time.sleep(std.time.nanos(target - now)) }
+            let wall = std.perf.now_ns() - begin
+            report(Run {
+                name: "soak", link: transport(cfg), round: i, workers: 4, wall_ns: wall,
+                idle: stats.idle, discarded: stats.discarded,
+            }, elapsed, move samples)?
+        }
+        if expected != ((seconds + 1) / 2).to_i64() { fail sql.Error.Internal }
+    }
+}

@@ -1,0 +1,265 @@
+namespace mariadb
+
+/// Lazily opened sessions, bounded by capacity. No network calls under the lock.
+pub struct Pool {
+    priv config: Config,
+    priv options: PoolOptions,
+    priv state: std.sync.Shared<std.sync.Mutex<Inventory>>,
+}
+
+pub fn Pool.open(config: Config, capacity: u64) -> Pool fails { sql.Error } {
+    Pool.open_with(config, capacity, PoolOptions {})?
+}
+
+pub fn Pool.open_with(config: Config, capacity: u64, options: PoolOptions) -> Pool fails { sql.Error } {
+    validate(config)?
+    options.check()?
+    if capacity == 0 || capacity > 1024 || config.database.len() == 0 { fail .Usage }
+    let initial = Inventory { idle: [], stats: Stats { capacity }, counters: PoolCounters {}, queue: [], next_id: 1 }
+    Pool { config: config.clone(), options, state: std.sync.Shared.new_mutex<Inventory>(move initial) }
+}
+
+pub fn Pool.stats(pool: Pool) -> Stats {
+    std.sync.Shared.with_mutex<Inventory, Stats>(pool.state, |mut s: Inventory| -> Stats {
+        let snapshot = s.stats
+        snapshot.idle = s.idle.len()
+        snapshot.waiting = s.pending()
+        snapshot
+    })
+}
+
+pub fn Pool.counters(pool: Pool) -> PoolCounters {
+    std.sync.Shared.with_mutex<Inventory, PoolCounters>(pool.state, |mut s: Inventory| -> PoolCounters { s.counters })
+}
+
+priv fn Pool.is_draining(pool: Pool) -> bool {
+    std.sync.Shared.with_mutex<Inventory, bool>(pool.state, |mut s: Inventory| -> bool { s.stats.draining })
+}
+
+/// Combined capacity of MariaDB receive buffers in currently idle sessions.
+/// This excludes packet objects, the SQL cache, the TLS layer and OS buffers.
+pub fn Pool.idle_buffer_bytes(pool: Pool) -> u64 {
+    std.sync.Shared.with_mutex<Inventory, u64>(pool.state, |mut s: Inventory| -> u64 {
+        let total = 0u64
+        for i in 0u64..s.idle.len() { total = total + s.idle[i].buffer_capacity() }
+        total
+    })
+}
+
+pub fn Pool.close(move pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Pool { state, .. } = move pool
+    // Pool never clones or exposes its Shared handle. It is the only owner.
+    let inventory = loop (owner: std.sync.Shared<std.sync.Mutex<Inventory>> = move state) {
+        match move std.sync.Shared.try_unwrap_mutex<Inventory>(move owner) {
+            .Ok(value) => break move value,
+            .Err(handle) => continue(move handle),
+        }
+    }
+    let Inventory { idle, queue, .. } = move inventory
+    for ticket in move queue { ticket.close() }
+    for c in move idle { c.close() }
+}
+
+fn elapsed_limit(now: u64, start: u64, ms: u64) -> bool {
+    ms != 0 && now >= start && now - start >= ms * 1000000
+}
+
+fn expired(o: PoolOptions, c: Conn, now: u64) -> bool {
+    elapsed_limit(now, c.born_at, o.max_lifetime_ms) || elapsed_limit(now, c.idle_since, o.max_idle_ms)
+}
+
+fn retire_idle(pool: Pool, drain: bool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let now = std.sys.Clock.now()
+    let options = pool.options
+    let removed = std.sync.Shared.with_mutex<Inventory, Vec<Conn>>(pool.state, |mut s: Inventory| -> Vec<Conn> {
+        let out = Vec.new<Conn>()
+        if drain {
+            s.stats.draining = true
+            for i in 0u64..s.queue.len() { s.queue[i].wake() }
+        }
+        let all_idle = std.mem.replace(mut s.idle, [])
+        for c in move all_idle {
+            if drain || expired(options, c, now) { out.push(move c) } else { s.idle.push(move c) }
+        }
+        s.stats.open = s.stats.open - out.len()
+        if drain { s.counters.drained = s.counters.drained.wrapping_add(out.len()) }
+        else { s.counters.expired = s.counters.expired.wrapping_add(out.len()); s.wake_next() }
+        move out
+    })
+    let count = removed.len()
+    let until = deadline(250)
+    for c in move removed { c.close_before(until) }
+    count
+}
+
+/// Close expired idle sessions now. The pool also checks age lazily on use.
+pub fn Pool.prune(pool: Pool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    retire_idle(pool, false)
+}
+
+/// Stop admitting work, wake waiters and close idle connections. Existing
+/// leases finish normally and close on return. Still call Pool.close at exit.
+pub fn Pool.drain(pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let _ = retire_idle(pool, true)
+}
+
+@derive(Copy)
+enum Retirement { Broken, Expired, Drained, Failed, Timeout }
+
+fn Inventory.record(mut s: Inventory, why: Retirement) {
+    match why {
+        .Broken => s.stats.discarded = s.stats.discarded.wrapping_add(1),
+        .Expired => s.counters.expired = s.counters.expired.wrapping_add(1),
+        .Drained => s.counters.drained = s.counters.drained.wrapping_add(1),
+        .Failed => s.counters.failed = s.counters.failed.wrapping_add(1),
+        .Timeout => s.stats.timeouts = s.stats.timeouts.wrapping_add(1),
+    }
+}
+
+fn unreserve(pool: Pool, why: Retirement) {
+    std.sync.Shared.with_mutex<Inventory, ()>(pool.state, |mut s: Inventory| -> () {
+        s.stats.open = s.stats.open - 1
+        s.record(why)
+        s.wake_next()
+    })
+}
+
+fn acquire_socket(pool: Pool, move slot: Option<Conn>, until: u64) -> (Conn, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    if move slot is .Some(conn) {
+        let old = expired(pool.options, conn, std.sys.Clock.now())
+        if !old && (try conn.ping_before(until)).is_ok() { return (move conn, true) }
+        conn.close_before(until)
+        // Keep this reservation while replacing an expired or stale session.
+        std.sync.Shared.with_mutex<Inventory, ()>(pool.state, |mut s: Inventory| -> () {
+            s.record(if old { Retirement.Expired } else { Retirement.Broken })
+        })
+    }
+    let _ = remaining(until)?
+    if pool.is_draining() { fail .Connection }
+    let conn = connect_before(pool.config, until)?
+    (move conn, false)
+}
+
+fn checkout(pool: Pool) -> std.sync.Mutex<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let until = if pool.options.acquire_ms == 0 { std.u64.MAX } else { deadline(pool.options.acquire_ms) }
+    let slot = reserve(pool, until)?
+    let (conn, reused) = acquire_socket(pool, move slot, until) catch {
+        e => {
+            unreserve(pool, if e is .Timeout { Retirement.Timeout } else { Retirement.Failed })
+            fail e
+        }
+    }
+    remaining(until) catch {
+        e => {
+            conn.close_before(until)
+            unreserve(pool, if e is .Timeout { Retirement.Timeout } else { Retirement.Failed })
+            fail e
+        }
+    }
+    // Drain may have started while the socket was opening or pinging.
+    let ready = std.sync.Shared.with_mutex<Inventory, bool>(pool.state, |mut s: Inventory| -> bool {
+        if s.stats.draining { return false }
+        if reused { s.counters.reused = s.counters.reused.wrapping_add(1) }
+        else { s.counters.created = s.counters.created.wrapping_add(1) }
+        true
+    })
+    if !ready {
+        conn.close_before(until)
+        unreserve(pool, .Drained)
+        fail .Connection
+    }
+    std.sync.Mutex.new<Conn>(move conn)
+}
+
+fn reset(mut c: Conn, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if c.broken || c.active != 0 { fail .Connection }
+    c.start()?
+    errdefer { c.broken = true }
+    c.wire.command([31u8])? // COM_RESET_CONNECTION
+    let reset_reply = c.wire.receive()?
+    if (ok_packet(reset_reply)?.status & 1) != 0 { fail .Transaction }
+    c.cache.clear()
+    c.insert_id = 0
+    // COM_RESET_CONNECTION preserves the selected schema. Restore it explicitly.
+    let select_db = Vec.new<u8>()
+    select_db.push(2) // COM_INIT_DB
+    select_db.push_bytes(config.database)
+    c.wire.command(select_db)?
+    let db_reply = c.wire.receive()?
+    c.wire.status = ok_packet(db_reply)?.status
+    c.wire.initialize(config.statement_ms)?
+    c.wire.trim_input(std.num.min<u64>(65536, c.wire.retain_bytes))
+}
+
+fn checkin(pool: Pool, move session: std.sync.Mutex<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let conn = session.into_inner()
+    if conn.broken || conn.active != 0 {
+        conn.close()
+        unreserve(pool, .Broken)
+        return
+    }
+    let lifetime = pool.options.max_lifetime_ms
+    if elapsed_limit(std.sys.Clock.now(), conn.born_at, lifetime) {
+        conn.close()
+        unreserve(pool, .Expired)
+        return
+    }
+    if pool.is_draining() {
+        conn.close()
+        unreserve(pool, .Drained)
+        return
+    }
+    if (try reset(mut conn, pool.config)).is_err() {
+        conn.close()
+        unreserve(pool, .Broken)
+        return
+    }
+    conn.idle_since = std.sys.Clock.now()
+    let retired = std.sync.Shared.with_mutex<Inventory, Option<Conn>>(pool.state, |mut s: Inventory| -> Option<Conn> {
+        if s.stats.draining { return .Some(move conn) }
+        s.idle.push(move conn)
+        s.wake_next()
+        .None
+    })
+    if move retired is .Some(c) {
+        c.close()
+        unreserve(pool, .Drained)
+    }
+}
+
+/// Holds one exclusive session for the block, including all of its transactions.
+/// Pool.open fails fast at capacity. Pool.open_with can bound queue and time.
+pub layer Checkout(pool: Pool): sql.Db, Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let session: std.sync.Mutex<Conn> = checkout(pool)?
+    defer checkin(pool, move session)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        session.with(|mut c: Conn| -> sql.BatchOut { c.run(tx, kind, s, params, stmt_id)? })
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        session.with(|mut c: Conn| -> u64 { c.begin(mode)? })
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.commit(tx_id)? })
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.rollback(tx_id)? })
+    }
+    fn ping() fails { sql.Error } {
+        session.with(|mut c: Conn| -> () { c.ping()? })
+    }
+    fn server_id() -> u32 { session.with(|mut c: Conn| -> u32 { c.server_id() }) }
+    fn server_version() -> str { session.with(|mut c: Conn| -> str { c.server_version() }) }
+    fn last_insert_id() -> u64 { session.with(|mut c: Conn| -> u64 { c.last_insert_id() }) }
+    fn last_error() -> Option<ServerError> {
+        session.with(|mut c: Conn| -> Option<ServerError> { c.last_error() })
+    }
+    fn commit_uncertain() -> bool { session.with(|mut c: Conn| -> bool { c.commit_uncertain() }) }
+    fn execution_uncertain() -> bool { session.with(|mut c: Conn| -> bool { c.execution_uncertain() }) }
+    fn rollback_only() -> bool { session.with(|mut c: Conn| -> bool { c.rollback_only() }) }
+    fn is_broken() -> bool { session.with(|mut c: Conn| -> bool { c.is_broken() }) }
+    fn buffer_capacity() -> u64 { session.with(|mut c: Conn| -> u64 { c.buffer_capacity() }) }
+    fn cached_statements() -> u64 { session.with(|mut c: Conn| -> u64 { c.cache.len() }) }
+}
